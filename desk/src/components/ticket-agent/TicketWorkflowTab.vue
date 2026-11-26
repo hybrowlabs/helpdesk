@@ -19,7 +19,7 @@
         </div>
         <div class="flex items-center gap-2">
           <Button
-            v-if="form?.perms?.write && (!data.workflow.name || isDirty)"
+            v-if="data.workflow.name ? form?.perms?.write && isDirty : form?.perms?.create"
             :label="data.workflow.name ? __('Save') : __('Create')"
             variant="solid"
             :loading="saveDoc.loading"

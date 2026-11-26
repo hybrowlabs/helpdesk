@@ -112,9 +112,11 @@ const tabs: ComputedRef<TabObject[]> = computed(() => {
     label: "Analytics",
     icon: LucideChartNoAxesColumn,
   });
+  // One tab serves every workflow, so it is named after the ticket's own type
+  // ("Account Opening", "Account Modification") rather than any one of them.
   _tabs.push({
     name: "workflow",
-    label: "AOF",
+    label: ticket?.value?.doc?.ticket_type || "Workflow",
     icon: LucideFileText,
   });
   return _tabs;
