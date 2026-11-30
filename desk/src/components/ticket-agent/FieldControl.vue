@@ -18,7 +18,22 @@
   </div>
   <div v-else class="flex flex-col gap-1">
     <FormLabel :label="field.label" :required="required" />
-    <template v-if="field.fieldtype === 'Link'">
+    <div v-if="field.fieldtype === 'Table'" class="flex flex-col gap-3">
+      <div v-for="(row, index) in modelValue || []" :key="row.name || index" class="rounded border p-3 flex flex-col gap-2">
+        <FieldControl
+          v-for="column in field.columns || []"
+          :key="column.fieldname"
+          :field="column"
+          :modelValue="row[column.fieldname]"
+          :disabled="disabled || !!row.name || !!column.read_only"
+          :required="!!column.reqd"
+          @update:modelValue="(value: any) => updateRow(index, column.fieldname, value)"
+        />
+        <Button v-if="!disabled && !row.name" :label="__('Remove')" @click="removeRow(index)" />
+      </div>
+      <Button v-if="!disabled" :label="__('Add row')" @click="emit('update:modelValue', [...(modelValue || []), {}])" />
+    </div>
+    <template v-else-if="field.fieldtype === 'Link'">
       <SearchComplete
         :key="`${modelValue}|${filterKey}`"
         :doctype="field.options"
@@ -196,11 +211,14 @@ const props = defineProps<{
 
 const emit = defineEmits<{ "update:modelValue": [value: any] }>();
 
-// Only Table MultiSelect. A plain Table is rows of columns, not a list of
-// links: rendering one here showed the agent its child rows' identities —
-// Email Queue hashes such as "53vcj30687" — in an editable picker. The
-// server no longer sends plain Tables; this keeps the control honest about
-// what it can actually display.
+function updateRow(index: number, fieldname: string, value: any) {
+  emit("update:modelValue", (props.modelValue || []).map((row: any, i: number) =>
+    i === index ? { ...row, [fieldname]: value } : row));
+}
+function removeRow(index: number) {
+  emit("update:modelValue", (props.modelValue || []).filter((_: any, i: number) => i !== index));
+}
+
 const isMultiLink = computed(
   () => props.field.fieldtype === "Table MultiSelect"
 );

@@ -25,6 +25,17 @@
             :loading="saveDoc.loading"
             @click="save"
           />
+          <Button
+            v-for="transition in workflowActions.data || []"
+            :key="transition.action"
+            :label="__(transition.action)"
+            :disabled="isDirty || saveDoc.loading || applyAction.loading"
+            :loading="applyAction.loading"
+            @click="applyAction.submit({ ticket: ticketId, action: transition.action })"
+          />
+          <span v-if="isDirty && workflowActions.data?.length" class="text-sm text-ink-gray-5">
+            {{ __('Save changes before choosing an action.') }}
+          </span>
         </div>
       </div>
 
@@ -196,7 +207,7 @@ const formMeta = createResource({
     // Pristine is what the form was born with, defaults included: an
     // untouched new form is not dirty, and Save stays offered only because
     // the document does not exist yet.
-    pristine.value = { ...defaults, ...(res.values || {}) };
+    pristine.value = JSON.parse(JSON.stringify({ ...defaults, ...(res.values || {}) }));
     if (!activeTab.value && res.fields?.length) {
       activeTab.value = firstTabLabel(res.fields);
     }
@@ -219,12 +230,33 @@ const isDirty = computed(() => {
   for (const k of keys) {
     const a = base[k] ?? "";
     const b = values[k] ?? "";
-    if (a !== b) return true;
+    if (JSON.stringify(a) !== JSON.stringify(b)) return true;
   }
   return false;
 });
 
 const form = computed(() => formMeta.data);
+
+const workflowActions = createResource({
+  url: "philips_captial.api.get_workflow_actions",
+  params: { ticket: ticketId.value },
+  auto: true,
+});
+const applyAction = createResource({
+  url: "philips_captial.api.apply_workflow_action",
+  onSuccess() {
+    toast.success(__("Workflow updated"));
+    workflow.reload();
+    formMeta.reload();
+    workflowActions.reload();
+    if (history.data) history.reload();
+    refreshTicket?.();
+  },
+  onError(error: any) {
+    toast.error((error?.messages || [error?.message || __("Workflow action failed")]).join(" "));
+    workflowActions.reload();
+  },
+});
 
 // ---- layout: fields -> tabs -> sections -> columns ----
 interface Section {
@@ -461,6 +493,7 @@ const saveDoc = createResource({
     toast.success(__("Saved"));
     workflow.data = res;
     formMeta.reload();
+    workflowActions.reload();
     // Saving here can change the ticket itself, not just this form: the status
     // is derived from this document, and reaching an outcome hands the ticket
     // to the next team, which reassigns it. Reloading only the ticket left the
@@ -514,5 +547,6 @@ function jumpToFirstMissingTab(html: string) {
 watch(ticketId, () => {
   workflow.reload();
   formMeta.reload();
+  workflowActions.reload();
 });
 </script>
