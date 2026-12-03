@@ -290,8 +290,12 @@ const VERIFICATION_STATUSES = [
   "Risk Pending",
 ];
 
-const primaryAction = computed(() =>
-  sortedActions.value.find((t) => !isReject(t))
+// The banner points at the step that closes verification: Complete when it is
+// offered, otherwise the first non-Reject action (e.g. Approve).
+const primaryAction = computed(
+  () =>
+    sortedActions.value.find((t) => t.next_state === "Completed") ??
+    sortedActions.value.find((t) => !isReject(t))
 );
 
 const showVerificationBanner = computed(() => {
@@ -343,6 +347,7 @@ interface Section {
 }
 interface Tab {
   label: string;
+  depends_on?: string;
   sections: Section[];
 }
 
@@ -362,7 +367,7 @@ const tabs = computed<Tab[]>(() => {
 
   for (const f of form.value?.fields || []) {
     if (f.fieldtype === "Tab Break") {
-      tab = { label: f.label, sections: [] };
+      tab = { label: f.label, depends_on: f.depends_on, sections: [] };
       out.push(tab);
       section = null;
       continue;
@@ -431,7 +436,10 @@ function hasActionHistory(section: Section): boolean {
 // Desk form does — an "Exception" tab on a rejected application opens onto an
 // empty pane and reads like something failed to load.
 const visibleTabs = computed<Tab[]>(() =>
-  tabs.value.filter((tab) => visibleSections(tab.sections).length)
+  tabs.value.filter(
+    (tab) =>
+      evalDependsOn(tab.depends_on) && visibleSections(tab.sections).length
+  )
 );
 
 // History is not built from fields, so it is appended to the field tabs
