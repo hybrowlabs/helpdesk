@@ -26,17 +26,31 @@
             @click="save"
           />
           <Button
-            v-for="transition in workflowActions.data || []"
+            v-for="transition in sortedActions"
             :key="transition.action"
             :label="__(transition.action)"
+            :theme="isReject(transition) ? 'red' : undefined"
+            :variant="isReject(transition) ? 'subtle' : 'solid'"
             :disabled="isDirty || saveDoc.loading || applyAction.loading"
             :loading="applyAction.loading"
             @click="applyAction.submit({ ticket: ticketId, action: transition.action })"
-          />
+          >
+            <template v-if="showsCheck(transition)" #prefix>
+              <LucideCheck class="h-4 w-4" />
+            </template>
+          </Button>
           <span v-if="isDirty && workflowActions.data?.length" class="text-sm text-ink-gray-5">
             {{ __('Save changes before choosing an action.') }}
           </span>
         </div>
+      </div>
+
+      <!-- Verification prompt -->
+      <div
+        v-if="showVerificationBanner"
+        class="mb-4 rounded border border-outline-amber-1 bg-surface-amber-1 px-3 py-2 text-sm text-ink-gray-7"
+      >
+        {{ verificationBannerText }}
       </div>
 
       <!-- Editable form -->
@@ -63,7 +77,10 @@
               >
                 {{ section.label }}
               </div>
-              <div class="grid grid-cols-2 gap-x-6 items-start">
+              <div
+                class="grid gap-x-6 items-start"
+                :class="hasActionHistory(section) ? 'grid-cols-1' : 'grid-cols-2'"
+              >
                 <div
                   v-for="(column, ci) in visibleColumns(section.columns)"
                   :key="ci"
@@ -78,6 +95,7 @@
                     :fields="form?.fields || []"
                     :disabled="isDisabled(field)"
                     :required="isRequired(field)"
+                    :rowEditable="form?.row_editable?.[field.fieldname]"
                     @update:modelValue="(v) => setValue(field, v)"
                   />
                 </div>
@@ -160,6 +178,7 @@ import {
   toast,
 } from "frappe-ui";
 import { computed, inject, reactive, ref, watch } from "vue";
+import LucideCheck from "~icons/lucide/check";
 
 const ticket = inject(TicketSymbol);
 // Provided by TicketAgent: reloads the ticket, its assignees and its activity
@@ -242,6 +261,64 @@ const workflowActions = createResource({
   params: { ticket: ticketId.value },
   auto: true,
 });
+interface WorkflowTransition {
+  action: string;
+  next_state?: string;
+  team?: string | null;
+}
+
+function isReject(t: WorkflowTransition): boolean {
+  return t.next_state === "Rejected" || t.action === "Reject";
+}
+
+function showsCheck(t: WorkflowTransition): boolean {
+  return !isReject(t) && /Verif|Approve/.test(t.action || "");
+}
+
+// Reject always comes last; otherwise keep the server's order.
+const sortedActions = computed<WorkflowTransition[]>(() => {
+  const list: WorkflowTransition[] = workflowActions.data || [];
+  return [
+    ...list.filter((t) => !isReject(t)),
+    ...list.filter((t) => isReject(t)),
+  ];
+});
+
+const VERIFICATION_STATUSES = [
+  "CSS Verification",
+  "Compliance Pending",
+  "Risk Pending",
+];
+
+const primaryAction = computed(() =>
+  sortedActions.value.find((t) => !isReject(t))
+);
+
+const showVerificationBanner = computed(() => {
+  const status = data.value?.workflow?.status;
+  const label = status?.label ?? status?.value ?? status;
+  return (
+    typeof label === "string" &&
+    VERIFICATION_STATUSES.includes(label) &&
+    !!primaryAction.value
+  );
+});
+
+const verificationBannerText = computed(() => {
+  const action = primaryAction.value;
+  if (!action) return "";
+  const team = action.team;
+  return team
+    ? __(
+        "Verification required from {0}. Add an Action History entry with remarks, set its status to Verified, save, then choose '{1}' above.",
+        [team, action.action]
+      )
+    : __(
+        "Verification required. Add an Action History entry with remarks, set its status to Verified, save, then choose '{0}' above.",
+        [action.action]
+      );
+});
+
 const applyAction = createResource({
   url: "philips_captial.api.apply_workflow_action",
   onSuccess() {
@@ -341,6 +418,12 @@ function visibleSections(sections: any[]) {
     (section) =>
       evalDependsOn(section.depends_on) &&
       visibleColumns(section.columns).length
+  );
+}
+
+function hasActionHistory(section: Section): boolean {
+  return section.columns.some((column) =>
+    column.some((field) => field.fieldname === "actions")
   );
 }
 

@@ -183,6 +183,8 @@ const subject = ref(String(route.query.subject ?? ""));
 const description = ref("");
 const attachments = ref([]);
 const templateFields = reactive({});
+let lastAutoSubject = "";
+let lastAutoDescription = "";
 
 const template = createResource({
   url: "helpdesk.helpdesk.doctype.hd_ticket_template.api.get_one",
@@ -250,13 +252,118 @@ const visibleFields = computed(() => {
   return _fields.map((field) => parseField(field, templateFields));
 });
 
-function handleOnFieldChange(e: any, fieldname: string, fieldtype: string) {
+function formatIntakeSubject(template: string, customer: string) {
+  if (!customer) return template;
+  if (/\{Client Name\}/i.test(template)) {
+    return template.replace(/\{Client Name\}/gi, customer);
+  }
+  const base = template.trimEnd();
+  if (!base) return customer;
+  const separator = /[-:]\s*$/.test(base) ? " " : " - ";
+  return `${base}${separator}${customer}`;
+}
+
+function escapeHtml(value: string) {
+  return value.replace(
+    /[&<>"']/g,
+    (character) =>
+      ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      }[character])
+  );
+}
+
+function withClientLine(content: string, customer: string) {
+  return content.replace(
+    /(<p>\s*Client:)\s*(.*?)(<\/p>)/i,
+    (_match, prefix, _value, suffix) =>
+      `${prefix}${customer ? ` ${escapeHtml(customer)}` : ""}${suffix}`
+  );
+}
+
+function withSourceLine(content: string, clientId: string) {
+  return content.replace(
+    /(<p>\s*Source DP \/ Client ID:)\s*(.*?)(<\/p>)/i,
+    (_match, prefix, _value, suffix) =>
+      `${prefix}${clientId ? ` ${escapeHtml(clientId)}` : ""}${suffix}`
+  );
+}
+
+async function applyStockTransferIntake(canUpdateSubject: boolean) {
+  const customer = String(templateFields.customer || "");
+  const intake = await call("philips_captial.pc_core.type_intake.get_intake", {
+    ticket_type: "Stock Transfer",
+    customer,
+  });
+  if (!intake) return;
+
+  const clientId = String(intake.client_id || "");
+  if (canUpdateSubject) {
+    subject.value = formatIntakeSubject(intake.subject || "", customer);
+    lastAutoSubject = subject.value;
+  }
+
+  const current = description.value;
+  const useTemplate =
+    !current ||
+    current === lastAutoDescription ||
+    current === intake.description;
+  const base = useTemplate ? intake.description || "" : current;
+  const updated = withSourceLine(withClientLine(base, customer), clientId);
+  if (updated !== current) description.value = updated;
+  if (useTemplate) lastAutoDescription = updated;
+}
+
+async function handleOnFieldChange(
+  e: any,
+  fieldname: string,
+  fieldtype: string
+) {
   templateFields[fieldname] = e.value;
+  const isIntakeField = fieldname === "ticket_type" || fieldname === "customer";
+  const canUpdateSubject = !subject.value || subject.value === lastAutoSubject;
+  const canUpdateDescription =
+    !description.value || description.value === lastAutoDescription;
   const fieldDependentFns = customOnChange.value?.[fieldname];
+  const pendingFieldChanges: Promise<unknown>[] = [];
+
+  if (
+    fieldname === "ticket_type" &&
+    !isCustomerPortal.value &&
+    (fieldDependentFns?.size || templateFields.ticket_type === "Stock Transfer")
+  ) {
+    if (canUpdateSubject) subject.value = "";
+    if (canUpdateDescription) description.value = "";
+  }
+
   if (fieldDependentFns) {
     fieldDependentFns.forEach((fn: Function) => {
-      fn(e.value, fieldtype);
+      const result = fn(e.value, fieldtype);
+      if (isIntakeField) pendingFieldChanges.push(Promise.resolve(result));
     });
+  }
+
+  if (!isIntakeField || isCustomerPortal.value) return;
+
+  try {
+    await Promise.all(pendingFieldChanges);
+  } finally {
+    if (fieldname === "ticket_type") {
+      if (templateFields.ticket_type === "Stock Transfer") {
+        await applyStockTransferIntake(canUpdateSubject);
+      } else {
+        if (canUpdateSubject) lastAutoSubject = subject.value;
+        if (canUpdateDescription) lastAutoDescription = description.value;
+      }
+    } else if (templateFields.ticket_type === "Stock Transfer") {
+      await applyStockTransferIntake(canUpdateSubject);
+    } else if (canUpdateSubject) {
+      lastAutoSubject = subject.value;
+    }
   }
 }
 

@@ -18,20 +18,51 @@
   </div>
   <div v-else class="flex flex-col gap-1">
     <FormLabel :label="field.label" :required="required" />
-    <div v-if="field.fieldtype === 'Table'" class="flex flex-col gap-3">
-      <div v-for="(row, index) in modelValue || []" :key="row.name || index" class="rounded border p-3 flex flex-col gap-2">
-        <FieldControl
-          v-for="column in field.columns || []"
+    <div
+      v-if="field.fieldtype === 'Table'"
+      class="flex flex-col"
+      :class="isActionHistory ? 'w-full gap-2' : 'gap-3'"
+    >
+      <div
+        v-for="(row, index) in modelValue || []"
+        :key="row.name || index"
+        class="rounded border"
+        :class="
+          isActionHistory
+            ? 'grid grid-cols-1 items-start gap-x-3 gap-y-2 border-outline-gray-2 bg-surface-gray-1 p-2.5 sm:grid-cols-2 xl:grid-cols-12'
+            : 'flex flex-col gap-2 p-3'
+        "
+      >
+        <template
+          v-for="column in visibleTableColumns(field.columns || [], row)"
           :key="column.fieldname"
-          :field="column"
-          :modelValue="row[column.fieldname]"
-          :disabled="disabled || !!row.name || !!column.read_only"
-          :required="!!column.reqd"
-          @update:modelValue="(value: any) => updateRow(index, column.fieldname, value)"
+        >
+          <FieldControl
+            :field="column"
+            :modelValue="rowValue(row, column)"
+            :disabled="isCellDisabled(row, column)"
+            :required="!!column.reqd"
+            :class="actionFieldClass(column.fieldname, row)"
+            @update:modelValue="(value: any) => updateRow(index, column.fieldname, value)"
+          />
+        </template>
+        <Button
+          v-if="!disabled && !row.name"
+          :label="__('Remove')"
+          :size="isActionHistory ? 'sm' : undefined"
+          :variant="isActionHistory ? 'subtle' : undefined"
+          :class="isActionHistory ? 'justify-self-end xl:col-span-2' : ''"
+          @click="removeRow(index)"
         />
-        <Button v-if="!disabled && !row.name" :label="__('Remove')" @click="removeRow(index)" />
       </div>
-      <Button v-if="!disabled" :label="__('Add row')" @click="emit('update:modelValue', [...(modelValue || []), {}])" />
+      <Button
+        v-if="!disabled"
+        :label="__('Add row')"
+        :size="isActionHistory ? 'sm' : undefined"
+        :variant="isActionHistory ? 'subtle' : undefined"
+        :class="isActionHistory ? 'self-start' : ''"
+        @click="emit('update:modelValue', [...(modelValue || []), {}])"
+      />
     </div>
     <template v-else-if="field.fieldtype === 'Link'">
       <SearchComplete
@@ -207,9 +238,65 @@ const props = defineProps<{
   doc?: Record<string, any>;
   // The form's field list, for naming the field a restriction waits on.
   fields?: any[];
+  // Child-row column fieldnames the user may still edit on SAVED rows
+  // (e.g. ["status"] for the team that holds the current stage).
+  rowEditable?: string[];
 }>();
 
 const emit = defineEmits<{ "update:modelValue": [value: any] }>();
+
+const isActionHistory = computed(() => props.field.fieldname === "actions");
+
+function visibleTableColumns(columns: any[], row: Record<string, any>) {
+  if (!isActionHistory.value) return columns;
+  return columns.filter(
+    (column) =>
+      (column.fieldname !== "action_by" || row.action_by) &&
+      (column.fieldname !== "action_at" || row.action_at)
+  );
+}
+
+// 12-column grid. Unsaved row: type 3 + remarks 5 + status 2 + Remove 2.
+// Saved row: type 2 + remarks (4/6/8) + status 2 + by 2 + at 2.
+function isCellDisabled(row: Record<string, any>, column: Record<string, any>) {
+  if (isActionHistory.value && column.fieldname === "status") {
+    return !!props.disabled || !props.rowEditable?.includes("status");
+  }
+  return !!props.disabled || !!row.name || !!column.read_only;
+}
+
+function rowValue(row: Record<string, any>, column: Record<string, any>) {
+  const value = row[column.fieldname];
+  if (
+    isActionHistory.value &&
+    column.fieldname === "status" &&
+    (value === undefined || value === null || value === "")
+  ) {
+    return column.default || "Pending";
+  }
+  return value;
+}
+
+function actionFieldClass(fieldname: string, row: Record<string, any>) {
+  if (!isActionHistory.value) return "";
+  const saved = !!row.name;
+  const missing = (row.action_by ? 0 : 1) + (row.action_at ? 0 : 1);
+  const remarksSpan = !saved
+    ? "xl:col-span-5"
+    : missing === 0
+      ? "xl:col-span-4"
+      : missing === 1
+        ? "xl:col-span-6"
+        : "xl:col-span-8";
+  const spans: Record<string, string> = {
+    action_type: saved ? "xl:col-span-2" : "xl:col-span-3",
+    remarks: remarksSpan,
+    status: "xl:col-span-2",
+    action_by: "xl:col-span-2",
+    action_at: "xl:col-span-2",
+  };
+  return `min-w-0 ${spans[fieldname] || "xl:col-span-3"}`;
+}
 
 function updateRow(index: number, fieldname: string, value: any) {
   emit("update:modelValue", (props.modelValue || []).map((row: any, i: number) =>
