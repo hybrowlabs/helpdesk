@@ -45,6 +45,29 @@
         </div>
       </div>
 
+      <!-- What this stage still needs before it can move on. Shown up here,
+           not only in the refusal toast, so the next step is known before an
+           action is tried. -->
+      <div
+        v-if="activeHints.length"
+        class="mb-4 flex flex-col gap-1.5 rounded border border-outline-amber-1 bg-surface-amber-1 px-3 py-2 text-sm text-ink-gray-7"
+      >
+        <div
+          v-for="hint in activeHints"
+          :key="hint.text"
+          class="flex items-center justify-between gap-3"
+        >
+          <span>{{ hint.text }}</span>
+          <Button
+            v-if="hint.tab"
+            size="sm"
+            variant="subtle"
+            :label="__('Go to {0}', [hint.tab])"
+            @click="activeTab = hint.tab"
+          />
+        </div>
+      </div>
+
       <!-- Verification prompt -->
       <div
         v-if="showVerificationBanner"
@@ -96,6 +119,9 @@
                     :disabled="isDisabled(field)"
                     :required="isRequired(field)"
                     :rowEditable="form?.row_editable?.[field.fieldname]"
+                    :rowEditableByRow="form?.row_editable_by_row?.[field.fieldname]"
+                    :columnValues="form?.link_values?.[field.fieldname]"
+                    :missingRequired="field.fieldname === 'actions' ? form?.missing_required : undefined"
                     @update:modelValue="(v) => setValue(field, v)"
                   />
                 </div>
@@ -223,6 +249,7 @@ const formMeta = createResource({
       }
     }
     Object.assign(values, defaults, res.values || {});
+    enforceCaseTypeApprovals(res.doctype);
     // Pristine is what the form was born with, defaults included: an
     // untouched new form is not dirty, and Save stays offered only because
     // the document does not exist yet.
@@ -256,6 +283,40 @@ const isDirty = computed(() => {
 
 const form = computed(() => formMeta.data);
 
+// Server-computed to-dos for this stage, plus the action types still to be
+// Verified. A remarks hint clears as soon as the box holds text, without
+// waiting for the save; the server still checks it when the action is chosen.
+interface StageHint {
+  text: string;
+  tab?: string;
+  field?: string;
+}
+const activeHints = computed<StageHint[]>(() => {
+  const hints: StageHint[] = (form.value?.hints || []).filter(
+    (h: StageHint) => !h.field || !String(values[h.field] ?? "").trim()
+  );
+  const missing: string[] = form.value?.missing_required || [];
+  if (missing.length) {
+    hints.push({
+      text: __("Mark {0} Verified in Action History before moving this request on.", [
+        missing.join(", "),
+      ]),
+      tab: form.value?.fields?.find((f: any) => f.fieldname === "actions")
+        ? actionHistoryTab.value
+        : undefined,
+    });
+  }
+  return hints;
+});
+
+// The tab holding the Action History table.
+const actionHistoryTab = computed(() => {
+  const tab = tabs.value.find((t) =>
+    t.sections.some((s) => hasActionHistory(s))
+  );
+  return tab?.label;
+});
+
 const workflowActions = createResource({
   url: "philips_captial.api.get_workflow_actions",
   params: { ticket: ticketId.value },
@@ -288,6 +349,8 @@ const VERIFICATION_STATUSES = [
   "CSS Verification",
   "Compliance Pending",
   "Risk Pending",
+  "Settlement Pending",
+  "HOD Pending",
 ];
 
 // The banner points at the step that closes verification: Complete when it is
@@ -336,6 +399,9 @@ const applyAction = createResource({
   onError(error: any) {
     toast.error((error?.messages || [error?.message || __("Workflow action failed")]).join(" "));
     workflowActions.reload();
+    // The refusal may name something this stage still needs; refresh the
+    // top bar so it is shown there too, not only in the toast.
+    formMeta.reload();
   },
 });
 
@@ -471,9 +537,37 @@ watch(activeTab, (tab) => {
 // Desk form does.
 async function setValue(field: any, value: any) {
   values[field.fieldname] = value;
+  if (field.fieldname === "consideration" && form.value?.doctype === "Stock Transfer Request") {
+    updateHodApproval();
+  }
   if (field.fieldtype !== "Link" || !form.value?.doctype) return;
   await applyFetched(field.fieldname, value);
+  if (field.fieldname === "case_type") {
+    enforceCaseTypeApprovals(form.value.doctype);
+  }
   clearStaleDependents(field.fieldname);
+}
+
+function updateHodApproval() {
+  // Match the controller: once requested, the HOD requirement is frozen.
+  if (values.hod_requested_on) return;
+  const original = form.value?.values || {};
+  const amount = Number(values.consideration || 0);
+  if (form.value?.name && amount === Number(original.consideration || 0)) {
+    values.hod_required = Number(original.hod_required || 0);
+    return;
+  }
+  const limit = Number(form.value?.workflow_config?.hod_limit || 0);
+  values.hod_required = limit > 0 && amount >= limit ? 1 : 0;
+}
+
+function enforceCaseTypeApprovals(doctype: string) {
+  if (doctype !== "Stock Transfer Request") return;
+  for (const key of ["risk", "settlement"]) {
+    if (Number(values[`case_type_${key}_required`])) {
+      values[`${key}_required`] = 1;
+    }
+  }
 }
 
 // A link that restricts other links invalidates them when it changes: move an

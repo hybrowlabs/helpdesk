@@ -17,12 +17,24 @@
     </p>
   </div>
   <div v-else class="flex flex-col gap-1">
-    <FormLabel :label="field.label" :required="required" />
+    <!-- Required is a note about what still has to be filled in. A locked
+         field cannot be filled in, so it carries no marker. -->
+    <FormLabel :label="field.label" :required="required && !disabled" />
     <div
       v-if="field.fieldtype === 'Table'"
       class="flex flex-col"
       :class="isActionHistory ? 'w-full gap-2' : 'gap-3'"
     >
+      <div
+        v-if="isActionHistory && missingRequired?.length"
+        class="flex items-start gap-2 rounded-md border border-outline-amber-2 bg-surface-amber-2 px-3 py-2.5 text-sm font-medium text-ink-gray-9"
+      >
+        <LucideAlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-ink-gray-9" />
+        <span>
+          {{ __("Required at this stage (mark Verified):") }}
+          <strong class="font-bold">{{ missingRequired.join(", ") }}</strong>
+        </span>
+      </div>
       <div
         v-for="(row, index) in modelValue || []"
         :key="row.name || index"
@@ -41,11 +53,18 @@
             :field="column"
             :modelValue="rowValue(row, column)"
             :disabled="isCellDisabled(row, column)"
-            :required="!!column.reqd"
+            :required="!!column.reqd && !isCellDisabled(row, column)"
+            :allowedValues="row.name ? undefined : columnValues?.[column.fieldname]"
             :class="actionFieldClass(column.fieldname, row)"
             @update:modelValue="(value: any) => updateRow(index, column.fieldname, value)"
           />
         </template>
+        <p
+          v-if="isActionHistory && row.remarks_edited_by"
+          class="order-last text-xs text-ink-gray-5 sm:col-span-2 xl:col-span-12"
+        >
+          {{ __("Remarks edited by {0} on {1}", [row.remarks_edited_by, row.remarks_edited_at]) }}
+        </p>
         <Button
           v-if="!disabled && !row.name"
           :label="__('Remove')"
@@ -162,6 +181,24 @@
       :disabled="disabled"
       @update:modelValue="(v: string) => emit('update:modelValue', v)"
     />
+    <!-- A locked date or time is plain text. The picker's wrapper opens its
+         calendar on click even when its input is disabled, so a read-only
+         stamp such as Added At would still offer to be changed. -->
+    <FormControl
+      v-else-if="
+        disabled &&
+        (field.fieldtype === 'Date' ||
+          field.fieldtype === 'Datetime' ||
+          field.fieldtype === 'Time')
+      "
+      type="text"
+      :modelValue="
+        field.fieldtype === 'Time'
+          ? timeValue
+          : String(modelValue ?? '').replace(/\.\d+$/, '')
+      "
+      :disabled="true"
+    />
     <FormControl
       v-else-if="field.fieldtype === 'Date'"
       type="date"
@@ -215,6 +252,7 @@ import { __ } from "@/translation.ts";
 import { SearchComplete } from "@/components";
 import SearchMultiSelect from "@/components/SearchMultiSelect.vue";
 import LucideX from "~icons/lucide/x";
+import LucideAlertTriangle from "~icons/lucide/triangle-alert";
 import LucidePaperclip from "~icons/lucide/paperclip";
 import LucideUpload from "~icons/lucide/upload";
 import {
@@ -241,28 +279,48 @@ const props = defineProps<{
   // Child-row column fieldnames the user may still edit on SAVED rows
   // (e.g. ["status"] for the team that holds the current stage).
   rowEditable?: string[];
+  // The same, per saved row name. When given it is authoritative: a row's
+  // Status is its own team's, and its Remarks are its author's.
+  rowEditableByRow?: Record<string, string[]>;
+  // Per-column option lists for a table's Link columns (server-decided).
+  columnValues?: Record<string, string[]>;
+  // A Link field's permitted values; undefined means unrestricted.
+  allowedValues?: string[];
+  // Action types still to be Verified at the current stage.
+  missingRequired?: string[];
 }>();
 
 const emit = defineEmits<{ "update:modelValue": [value: any] }>();
 
 const isActionHistory = computed(() => props.field.fieldname === "actions");
 
+const STAMPED = ["team", "action_by", "action_at", "remarks_edited_by", "remarks_edited_at"];
+
 function visibleTableColumns(columns: any[], row: Record<string, any>) {
   if (!isActionHistory.value) return columns;
+  // Stamped columns only show once the server has filled them; the edit
+  // trail is shown as a note under the row instead of two more cells.
   return columns.filter(
     (column) =>
-      (column.fieldname !== "action_by" || row.action_by) &&
-      (column.fieldname !== "action_at" || row.action_at)
+      !column.fieldname.startsWith("remarks_edited_") &&
+      (!STAMPED.includes(column.fieldname) || row[column.fieldname])
   );
 }
 
-// 12-column grid. Unsaved row: type 3 + remarks 5 + status 2 + Remove 2.
-// Saved row: type 2 + remarks (4/6/8) + status 2 + by 2 + at 2.
-function isCellDisabled(row: Record<string, any>, column: Record<string, any>) {
-  if (isActionHistory.value && column.fieldname === "status") {
-    return !!props.disabled || !props.rowEditable?.includes("status");
+function savedRowEditable(row: Record<string, any>, fieldname: string) {
+  if (props.rowEditableByRow) {
+    return !!props.rowEditableByRow[row.name]?.includes(fieldname);
   }
-  return !!props.disabled || !!row.name || !!column.read_only;
+  return !!props.rowEditable?.includes(fieldname);
+}
+
+function isCellDisabled(row: Record<string, any>, column: Record<string, any>) {
+  if (props.disabled || column.read_only) return true;
+  if (isActionHistory.value && column.fieldname === "status") {
+    return row.name ? !savedRowEditable(row, "status") : !props.rowEditable?.includes("status");
+  }
+  if (row.name) return !savedRowEditable(row, column.fieldname);
+  return false;
 }
 
 function rowValue(row: Record<string, any>, column: Record<string, any>) {
@@ -277,23 +335,18 @@ function rowValue(row: Record<string, any>, column: Record<string, any>) {
   return value;
 }
 
+// 12-column grid. Unsaved row: type 3 + remarks 5 + status 2 + Remove 2.
+// Saved row: type 3 + team 2 + status 2 + by 2 + at 3, remarks full width.
 function actionFieldClass(fieldname: string, row: Record<string, any>) {
   if (!isActionHistory.value) return "";
   const saved = !!row.name;
-  const missing = (row.action_by ? 0 : 1) + (row.action_at ? 0 : 1);
-  const remarksSpan = !saved
-    ? "xl:col-span-5"
-    : missing === 0
-      ? "xl:col-span-4"
-      : missing === 1
-        ? "xl:col-span-6"
-        : "xl:col-span-8";
   const spans: Record<string, string> = {
-    action_type: saved ? "xl:col-span-2" : "xl:col-span-3",
-    remarks: remarksSpan,
+    action_type: "xl:col-span-3",
+    team: "xl:col-span-2",
+    remarks: saved ? "xl:col-span-12 xl:order-last" : "xl:col-span-5",
     status: "xl:col-span-2",
     action_by: "xl:col-span-2",
-    action_at: "xl:col-span-2",
+    action_at: "xl:col-span-3",
   };
   return `min-w-0 ${spans[fieldname] || "xl:col-span-3"}`;
 }
@@ -328,7 +381,14 @@ const isMultiLink = computed(
 // falls back to, and the control is disabled on top — the list comes back
 // empty and nothing can be picked from it either way. The label names the
 // field to fill in first, so a disabled control is not a mystery.
-const linkFilters = computed<Record<string, any>>(() => resolvedFilters.value.filters);
+const linkFilters = computed<Record<string, any>>(() => {
+  const filters = { ...resolvedFilters.value.filters };
+  if (props.allowedValues) {
+    // An empty list must still restrict: a sentinel keeps the clause valid.
+    filters.name = ["in", props.allowedValues.length ? props.allowedValues : ["__none__"]];
+  }
+  return filters;
+});
 const filtersUnresolved = computed(() => resolvedFilters.value.unresolved);
 
 const resolvedFilters = computed<{
