@@ -249,6 +249,7 @@ const formMeta = createResource({
       }
     }
     Object.assign(values, defaults, res.values || {});
+    enforceCaseTypeApprovals(res.doctype);
     // Pristine is what the form was born with, defaults included: an
     // untouched new form is not dirty, and Save stays offered only because
     // the document does not exist yet.
@@ -348,6 +349,8 @@ const VERIFICATION_STATUSES = [
   "CSS Verification",
   "Compliance Pending",
   "Risk Pending",
+  "Settlement Pending",
+  "HOD Pending",
 ];
 
 // The banner points at the step that closes verification: Complete when it is
@@ -534,9 +537,37 @@ watch(activeTab, (tab) => {
 // Desk form does.
 async function setValue(field: any, value: any) {
   values[field.fieldname] = value;
+  if (field.fieldname === "consideration" && form.value?.doctype === "Stock Transfer Request") {
+    updateHodApproval();
+  }
   if (field.fieldtype !== "Link" || !form.value?.doctype) return;
   await applyFetched(field.fieldname, value);
+  if (field.fieldname === "case_type") {
+    enforceCaseTypeApprovals(form.value.doctype);
+  }
   clearStaleDependents(field.fieldname);
+}
+
+function updateHodApproval() {
+  // Match the controller: once requested, the HOD requirement is frozen.
+  if (values.hod_requested_on) return;
+  const original = form.value?.values || {};
+  const amount = Number(values.consideration || 0);
+  if (form.value?.name && amount === Number(original.consideration || 0)) {
+    values.hod_required = Number(original.hod_required || 0);
+    return;
+  }
+  const limit = Number(form.value?.workflow_config?.hod_limit || 0);
+  values.hod_required = limit > 0 && amount >= limit ? 1 : 0;
+}
+
+function enforceCaseTypeApprovals(doctype: string) {
+  if (doctype !== "Stock Transfer Request") return;
+  for (const key of ["risk", "settlement"]) {
+    if (Number(values[`case_type_${key}_required`])) {
+      values[`${key}_required`] = 1;
+    }
+  }
 }
 
 // A link that restricts other links invalidates them when it changes: move an
