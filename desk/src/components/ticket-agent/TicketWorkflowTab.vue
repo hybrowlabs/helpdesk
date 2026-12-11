@@ -102,7 +102,7 @@
               </div>
               <div
                 class="grid gap-x-6 items-start"
-                :class="hasActionHistory(section) ? 'grid-cols-1' : 'grid-cols-2'"
+                :class="spansFullWidth(section) ? 'grid-cols-1' : 'grid-cols-2'"
               >
                 <div
                   v-for="(column, ci) in visibleColumns(section.columns)"
@@ -118,9 +118,11 @@
                     :fields="form?.fields || []"
                     :disabled="isDisabled(field)"
                     :required="isRequired(field)"
+                    :error="fieldErrors[field.fieldname]"
                     :rowEditable="form?.row_editable?.[field.fieldname]"
                     :rowEditableByRow="form?.row_editable_by_row?.[field.fieldname]"
                     :columnValues="form?.link_values?.[field.fieldname]"
+                    :fixedRows="(form?.fixed_rows || []).includes(field.fieldname)"
                     :missingRequired="field.fieldname === 'actions' ? form?.missing_required : undefined"
                     @update:modelValue="(v) => setValue(field, v)"
                   />
@@ -226,6 +228,9 @@ const workflow = createResource({
 const data = computed(() => workflow.data);
 
 const values = reactive<Record<string, any>>({});
+// Fields the server refused on the last save, by fieldname. A field stays
+// marked until the user gives it a value, then goes back to normal.
+const fieldErrors = reactive<Record<string, string>>({});
 const pristine = ref<Record<string, any>>({});
 const activeTab = ref("");
 
@@ -250,6 +255,10 @@ const formMeta = createResource({
     }
     Object.assign(values, defaults, res.values || {});
     enforceCaseTypeApprovals(res.doctype);
+    liveHints.value = null;
+    // A new case has no saved rows yet; ask the server which teams it will
+    // consult so the cards are on screen before the first save.
+    if (res.live_preview && !res.name) runPreview(true);
     // Pristine is what the form was born with, defaults included: an
     // untouched new form is not dirty, and Save stays offered only because
     // the document does not exist yet.
@@ -292,7 +301,9 @@ interface StageHint {
   field?: string;
 }
 const activeHints = computed<StageHint[]>(() => {
-  const hints: StageHint[] = (form.value?.hints || []).filter(
+  // The server's answer to the values on screen replaces the hints it sent
+  // with the form, so a hint clears as soon as the field behind it is fixed.
+  const hints: StageHint[] = (liveHints.value ?? form.value?.hints ?? []).filter(
     (h: StageHint) => !h.field || !String(values[h.field] ?? "").trim()
   );
   const missing: string[] = form.value?.missing_required || [];
@@ -328,8 +339,9 @@ interface WorkflowTransition {
   team?: string | null;
 }
 
+// "Reject" and the per-team "Reject DP" style actions of Account Closure.
 function isReject(t: WorkflowTransition): boolean {
-  return t.next_state === "Rejected" || t.action === "Reject";
+  return t.next_state === "Rejected" || /^Reject\b/.test(t.action || "");
 }
 
 function showsCheck(t: WorkflowTransition): boolean {
@@ -362,6 +374,10 @@ const primaryAction = computed(
 );
 
 const showVerificationBanner = computed(() => {
+  // The Action History "mark Verified" instruction belongs to Stock Transfer.
+  // Account Closure has statuses of the same names but decides on its own
+  // cards, so the banner would send the agent to a step that does not exist.
+  if (form.value?.doctype !== "Stock Transfer Request") return false;
   const status = data.value?.workflow?.status;
   const label = status?.label ?? status?.value ?? status;
   return (
@@ -390,6 +406,7 @@ const applyAction = createResource({
   url: "philips_captial.api.apply_workflow_action",
   onSuccess() {
     toast.success(__("Workflow updated"));
+    clearFieldErrors();
     workflow.reload();
     formMeta.reload();
     workflowActions.reload();
@@ -397,7 +414,22 @@ const applyAction = createResource({
     refreshTicket?.();
   },
   onError(error: any) {
-    toast.error((error?.messages || [error?.message || __("Workflow action failed")]).join(" "));
+    // A refusal that names fields (the signature, the reason, a missing
+    // document) is shown like a refused save: those fields are outlined in
+    // red and the tab holding the first one opens. Anything else is a toast.
+    const body = (error?.messages?.length ? error.messages : [error?.message].filter(Boolean)).join("");
+    if (body.includes("data-field=")) {
+      const heading = body.match(/^\s*<h4[^>]*>(.*?)<\/h4>/i);
+      markInvalidFields(heading ? body.slice(heading[0].length) : body, true);
+      $dialog({
+        title: heading ? heading[1].trim() : __("This case cannot move on yet"),
+        html: heading ? body.slice(heading[0].length) : body,
+        size: "md",
+        actions: [{ label: __("Got it"), variant: "solid" }],
+      });
+    } else {
+      toast.error((error?.messages || [error?.message || __("Workflow action failed")]).join(" "));
+    }
     workflowActions.reload();
     // The refusal may name something this stage still needs; refresh the
     // top bar so it is shown there too, not only in the toast.
@@ -498,6 +530,23 @@ function hasActionHistory(section: Section): boolean {
   );
 }
 
+// Account Closure's two tables are drawn as a card grid and a timeline. Both
+// need the whole width: in the two-column section grid a lone column takes
+// only the left half, which on a wide screen leaves the cards cramped beside
+// a blank half. Other flows' tables are left as they were.
+const FULL_WIDTH_TABLES = [
+  "Account Closure Confirmation",
+  "Account Closure Approval Log",
+];
+function spansFullWidth(section: Section): boolean {
+  return (
+    hasActionHistory(section) ||
+    section.columns.some((column) =>
+      column.some((field) => FULL_WIDTH_TABLES.includes(field.options))
+    )
+  );
+}
+
 // Likewise a tab with nothing left to show must drop its button, the way the
 // Desk form does — an "Exception" tab on a rejected application opens onto an
 // empty pane and reads like something failed to load.
@@ -537,8 +586,20 @@ watch(activeTab, (tab) => {
 // Desk form does.
 async function setValue(field: any, value: any) {
   values[field.fieldname] = value;
+  if (fieldErrors[field.fieldname] && hasValue(value)) {
+    delete fieldErrors[field.fieldname];
+  }
   if (field.fieldname === "consideration" && form.value?.doctype === "Stock Transfer Request") {
     updateHodApproval();
+  }
+  if (form.value?.live_preview) {
+    // Until the agent picks the closing desk it follows the demat answer.
+    // Their pick is recorded in a flag the server reads; the value the
+    // preview writes back is not a pick and never sets it.
+    if (field.fieldname === "execution_desk" && value) {
+      values.execution_desk_chosen = 1;
+    }
+    schedulePreview();
   }
   if (field.fieldtype !== "Link" || !form.value?.doctype) return;
   await applyFetched(field.fieldname, value);
@@ -546,6 +607,64 @@ async function setValue(field: any, value: any) {
     enforceCaseTypeApprovals(form.value.doctype);
   }
   clearStaleDependents(field.fieldname);
+}
+
+// ---- live preview ----
+// Some fields are worked out by the server from others: NIL Holding from the
+// demat answer, whether Compliance or Management is needed from the account
+// type, value and the settings, the document gate from the documents attached.
+// Waiting for Save to show them leaves the form saying one thing while the
+// answers beside it say another. So as a field changes the server is asked
+// what a save would make of the values on screen, and the computed fields,
+// the confirmation cards of a new case and the stage hints are updated from
+// the reply. Nothing is saved.
+const liveHints = ref<StageHint[] | null>(null);
+let previewTimer: ReturnType<typeof setTimeout> | undefined;
+let previewSeq = 0;
+
+function schedulePreview() {
+  clearTimeout(previewTimer);
+  // Typing in a text box fires per keystroke; one request per pause is enough.
+  previewTimer = setTimeout(() => runPreview(false), 300);
+}
+
+async function runPreview(initial: boolean) {
+  const seq = ++previewSeq;
+  let res: any;
+  try {
+    res = await call("philips_captial.api.preview_workflow_doc", {
+      ticket: ticketId.value,
+      values: { ...values },
+    });
+  } catch {
+    // A preview that fails must never stop the agent working: Save and the
+    // server's own checks are still the authority.
+    return;
+  }
+  // An answer to an older edit would undo a newer one.
+  if (seq !== previewSeq || !res) return;
+  for (const [key, value] of Object.entries(res.values || {})) {
+    values[key] = value;
+  }
+  if (res.hints) liveHints.value = res.hints;
+  // Rows for a case that does not exist yet. An existing case's rows are the
+  // server's and are never replaced here.
+  if (res.confirmations && !form.value?.name) {
+    const typed = new Map<string, any>(
+      (values.confirmations || []).map((row: any) => [row.team, row])
+    );
+    values.confirmations = res.confirmations.map((row: any) => ({
+      ...row,
+      ...(typed.get(row.team) || {}),
+      // The label and the status are the server's, whatever was typed.
+      label: row.label,
+      status: row.status,
+    }));
+    // The initial rows are the form's starting point, not an edit.
+    if (initial) {
+      pristine.value = JSON.parse(JSON.stringify({ ...pristine.value, ...values }));
+    }
+  }
 }
 
 function updateHodApproval() {
@@ -676,6 +795,7 @@ const saveDoc = createResource({
   url: "philips_captial.api.save_workflow_doc",
   onSuccess(res: any) {
     toast.success(__("Saved"));
+    clearFieldErrors();
     workflow.data = res;
     formMeta.reload();
     workflowActions.reload();
@@ -702,6 +822,7 @@ const saveDoc = createResource({
     // see; a toast truncates them and offers no way to act. The server sends
     // formatted HTML, so render it rather than escaping it into `message`.
     if (html) {
+      markInvalidFields(html);
       jumpToFirstMissingTab(html);
       $dialog({
         title: title || __("This change could not be saved"),
@@ -719,6 +840,45 @@ function save() {
   saveDoc.submit({ ticket: ticketId.value, values: { ...values } });
 }
 
+function hasValue(value: any): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  return value !== undefined && value !== null && String(value).trim() !== "";
+}
+
+function clearFieldErrors() {
+  Object.keys(fieldErrors).forEach((k) => delete fieldErrors[k]);
+}
+
+// The server tags each missing field with its fieldname (`data-field`), so
+// the exact controls can be outlined instead of only listed in the dialog.
+function markInvalidFields(html: string, useMessages = false) {
+  clearFieldErrors();
+  const items = new DOMParser()
+    .parseFromString(html, "text/html")
+    .querySelectorAll<HTMLElement>("[data-field]");
+  let first: string | undefined;
+  items.forEach((item) => {
+    const name = item.dataset.field as string;
+    first ??= name;
+    // A refused save lists bare labels, so the message is generic; a refused
+    // action gives the reason in the list item, which is shown under the field.
+    fieldErrors[name] = useMessages
+      ? (item.textContent || "").trim()
+      : __("This field is required");
+  });
+  const tab = first && tabOfField(first);
+  if (tab) activeTab.value = tab;
+}
+
+// The tab a field sits on, so a refusal can open it.
+function tabOfField(fieldname: string): string | undefined {
+  return tabs.value.find((t) =>
+    t.sections.some((s) =>
+      s.columns.some((column) => column.some((f) => f.fieldname === fieldname))
+    )
+  )?.label;
+}
+
 // The server names the tab each missing field belongs to; open the first one
 // so the user lands where the work is.
 function jumpToFirstMissingTab(html: string) {
@@ -730,6 +890,7 @@ function jumpToFirstMissingTab(html: string) {
 }
 
 watch(ticketId, () => {
+  clearFieldErrors();
   workflow.reload();
   formMeta.reload();
   workflowActions.reload();

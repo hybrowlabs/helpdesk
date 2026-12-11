@@ -16,12 +16,31 @@
       {{ field.description }}
     </p>
   </div>
-  <div v-else class="flex flex-col gap-1">
+  <div
+    v-else
+    class="flex flex-col gap-1"
+    :class="error ? INVALID_CLASS : ''"
+  >
     <!-- Required is a note about what still has to be filled in. A locked
          field cannot be filled in, so it carries no marker. -->
     <FormLabel :label="field.label" :required="required && !disabled" />
+    <!-- Account Closure's two tables have a purpose-built view: a grid of one
+         card per team, and a read-only decision timeline. Matched on the child
+         doctype, not the fieldname, because Stock Transfer has its own
+         `approvals` table with different columns. -->
+    <ConfirmationCards
+      v-if="field.options === 'Account Closure Confirmation'"
+      :modelValue="modelValue"
+      :disabled="disabled"
+      :editableByRow="rowEditableByRow"
+      @update:modelValue="(v: any) => emit('update:modelValue', v)"
+    />
+    <ApprovalTimeline
+      v-else-if="field.options === 'Account Closure Approval Log'"
+      :modelValue="modelValue"
+    />
     <div
-      v-if="field.fieldtype === 'Table'"
+      v-else-if="field.fieldtype === 'Table'"
       class="flex flex-col"
       :class="isActionHistory ? 'w-full gap-2' : 'gap-3'"
     >
@@ -66,7 +85,7 @@
           {{ __("Remarks edited by {0} on {1}", [row.remarks_edited_by, row.remarks_edited_at]) }}
         </p>
         <Button
-          v-if="!disabled && !row.name"
+          v-if="!disabled && !row.name && !fixedRows"
           :label="__('Remove')"
           :size="isActionHistory ? 'sm' : undefined"
           :variant="isActionHistory ? 'subtle' : undefined"
@@ -75,7 +94,7 @@
         />
       </div>
       <Button
-        v-if="!disabled"
+        v-if="!disabled && !fixedRows"
         :label="__('Add row')"
         :size="isActionHistory ? 'sm' : undefined"
         :variant="isActionHistory ? 'subtle' : undefined"
@@ -221,14 +240,22 @@
       @update:modelValue="(v: string) => emit('update:modelValue', v)"
     />
     <FormControl
-      v-else-if="field.fieldtype === 'Int' || field.fieldtype === 'Float'"
+      v-else-if="
+        field.fieldtype === 'Int' ||
+        field.fieldtype === 'Float' ||
+        field.fieldtype === 'Currency'
+      "
       type="number"
       :modelValue="modelValue"
       :disabled="disabled"
       @update:modelValue="(v: string) => emit('update:modelValue', v)"
     />
     <FormControl
-      v-else-if="field.fieldtype === 'Small Text' || field.fieldtype === 'Text'"
+      v-else-if="
+        field.fieldtype === 'Small Text' ||
+        field.fieldtype === 'Text' ||
+        field.fieldtype === 'Text Editor'
+      "
       type="textarea"
       :modelValue="modelValue"
       :disabled="disabled"
@@ -241,6 +268,7 @@
       :disabled="disabled"
       @update:modelValue="(v: string) => emit('update:modelValue', v)"
     />
+    <p v-if="error" class="text-xs text-ink-red-6">{{ error }}</p>
     <p v-if="field.description" class="text-xs text-ink-gray-5">
       {{ field.description }}
     </p>
@@ -251,6 +279,8 @@
 import { __ } from "@/translation.ts";
 import { SearchComplete } from "@/components";
 import SearchMultiSelect from "@/components/SearchMultiSelect.vue";
+import ConfirmationCards from "@/components/ticket-agent/ConfirmationCards.vue";
+import ApprovalTimeline from "@/components/ticket-agent/ApprovalTimeline.vue";
 import LucideX from "~icons/lucide/x";
 import LucideAlertTriangle from "~icons/lucide/triangle-alert";
 import LucidePaperclip from "~icons/lucide/paperclip";
@@ -269,6 +299,9 @@ const props = defineProps<{
   modelValue: any;
   disabled?: boolean;
   required?: boolean;
+  // Set while the server has refused this field. Outlines the control in red
+  // and shows the message; the form removes it once the field has a value.
+  error?: string;
   // The whole form's current values. A link field may restrict itself by
   // another field — Sub Broker, RM and Trader show only the people at the
   // branch on this application — and that filter has to be resolved against
@@ -284,6 +317,9 @@ const props = defineProps<{
   rowEditableByRow?: Record<string, string[]>;
   // Per-column option lists for a table's Link columns (server-decided).
   columnValues?: Record<string, string[]>;
+  // The flow builds this table's rows itself (Account Closure's one row per
+  // team), so no row may be added or removed here.
+  fixedRows?: boolean;
   // A Link field's permitted values; undefined means unrestricted.
   allowedValues?: string[];
   // Action types still to be Verified at the current stage.
@@ -291,6 +327,16 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{ "update:modelValue": [value: any] }>();
+
+// Red outline and tint for whichever control the field renders. The controls
+// come from frappe-ui with their own border and hover colours, so the
+// overrides are important; they live on the wrapper so one switch covers
+// inputs, selects, textareas and the Link picker's button alike.
+const INVALID_CLASS =
+  "[&_input]:!border-outline-red-4 [&_input]:!bg-surface-red-1 " +
+  "[&_select]:!border-outline-red-4 [&_select]:!bg-surface-red-1 " +
+  "[&_textarea]:!border-outline-red-4 [&_textarea]:!bg-surface-red-1 " +
+  "[&_button]:!border-outline-red-4 [&_button]:!bg-surface-red-1";
 
 const isActionHistory = computed(() => props.field.fieldname === "actions");
 
