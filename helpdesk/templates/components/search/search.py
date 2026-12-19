@@ -1,32 +1,14 @@
 import frappe
 
+from helpdesk.api.knowledge_base import get_matching_articles
+
 
 @frappe.whitelist(allow_guest=True)
-def search_text(text):
-    text = frappe.db.escape(text)
-
-    categories = frappe.db.sql(
-        f"""
-			SELECT
-				category.category_name as title,
-				category.route
-			FROM `tabCategory` category
-			WHERE (category.category_name LIKE '%{text}%') OR (category.description LIKE '%{text}%')
-		""",
-        as_dict=True,
-    )
-
-    articles = frappe.db.sql(
-        f"""
-			SELECT
-				article.title,
-				article.route
-			FROM `tabArticle` article
-			WHERE (article.title LIKE '%{text}%') OR (article.content LIKE '%{text}%')
-		""",
-        as_dict=True,
-    )
-
-    results = articles + categories
-
-    return results
+def search_text(text: str):
+    return [
+        {
+            "title": article.title,
+            "route": f"helpdesk/kb-public/articles/{article.name}",
+        }
+        for article in get_matching_articles(text, ["name", "title"])
+    ]
