@@ -6,6 +6,8 @@ from frappe.utils import get_user_info_for_avatar
 
 from helpdesk.utils import is_agent
 
+ARTICLE_LIST_FIELDS = ["name", "title", "published_on", "modified", "author", "content"]
+
 
 @frappe.whitelist(allow_guest=True)
 def get_article(name: str):
@@ -101,11 +103,40 @@ def get_category_articles(category):
     articles = frappe.get_all(
         "HD Article",
         filters={"category": category, "status": "Published"},
-        fields=["name", "title", "published_on", "modified", "author", "content"],
+        fields=ARTICLE_LIST_FIELDS,
     )
+    return format_articles(articles)
+
+
+@frappe.whitelist()
+def search_category_articles(query: str):
+    """Published articles of all categories whose title or content has the text."""
+    return format_articles(get_matching_articles(query, ARTICLE_LIST_FIELDS))
+
+
+def get_matching_articles(text: str, fields: list[str]):
+    text = str(text or "").strip()
+    if not text:
+        return []
+
+    # % and _ are wildcards in LIKE: search for them as typed
+    for char in ("\\", "%", "_"):
+        text = text.replace(char, f"\\{char}")
+    pattern = f"%{text}%"
+    return frappe.get_all(
+        "HD Article",
+        filters={"status": "Published"},
+        or_filters={"title": ["like", pattern], "content": ["like", pattern]},
+        fields=fields,
+        order_by="modified desc",
+        limit=50,
+    )
+
+
+def format_articles(articles):
     for article in articles:
         article["author"] = get_user_info_for_avatar(article["author"])
-        soup = BeautifulSoup(article["content"], "html.parser")
+        soup = BeautifulSoup(article["content"] or "", "html.parser")
         article["content"] = str(soup.text)[:100]
 
     return articles
