@@ -5,8 +5,8 @@
     </div>
     <template v-else-if="data?.workflow">
       <!-- Header -->
-      <div class="mb-4 flex items-center justify-between">
-        <div class="flex items-center gap-2">
+      <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex min-w-0 flex-wrap items-center gap-2">
           <span class="text-lg font-semibold text-ink-gray-8">
             {{ data.workflow.name || __(data.workflow.doctype) }}
           </span>
@@ -16,8 +16,22 @@
             :theme="data.workflow.status.color"
             variant="subtle"
           />
+          <div v-if="progressTab && !formMeta.loading" class="flex min-w-0 flex-wrap items-center gap-2 text-sm" aria-live="polite">
+            <span class="text-ink-gray-5">{{ stageAssignees.length ? __('Assigned to') : __('Unassigned') }}</span>
+            <span v-for="user in stageAssignees" :key="user" :title="user" class="flex min-w-0 items-center gap-1.5 text-ink-gray-8">
+              <UserAvatar :name="user" size="xs" />
+              <span class="break-words font-medium">{{ users.getUser(user)?.full_name || user }}</span>
+            </span>
+          </div>
+          <Badge
+            v-for="badge in workflowBadges"
+            :key="badge.fieldname"
+            :label="badge.label"
+            :theme="badge.theme || 'orange'"
+            variant="subtle"
+          />
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex min-w-0 flex-wrap items-center gap-2">
           <Button
             v-if="data.workflow.name ? form?.perms?.write && isDirty : form?.perms?.create"
             :label="data.workflow.name ? __('Save') : __('Create')"
@@ -31,9 +45,9 @@
             :label="__(transition.action)"
             :theme="isReject(transition) ? 'red' : undefined"
             :variant="isReject(transition) ? 'subtle' : 'solid'"
-            :disabled="isDirty || saveDoc.loading || applyAction.loading"
+            :disabled="isDirty || saveDoc.loading || applyAction.loading || releaseBlocked(transition)"
             :loading="applyAction.loading"
-            @click="applyAction.submit({ ticket: ticketId, action: transition.action })"
+            @click="onAction(transition)"
           >
             <template v-if="showsCheck(transition)" #prefix>
               <LucideCheck class="h-4 w-4" />
@@ -44,6 +58,47 @@
           </span>
         </div>
       </div>
+
+      <Dialog
+        v-model:open="showExecutionDialog"
+        :title="__(executionAction)"
+        :actions="[{ label: __(executionAction), variant: 'solid', loading: applyAction.loading, onClick: submitExecution }]"
+      >
+        <p class="text-sm text-ink-gray-7">{{ __('Confirm this execution action?') }}</p>
+      </Dialog>
+
+      <Dialog
+        v-model:open="showRejectDialog"
+        :title="__('Reject this case')"
+        :actions="[
+          {
+            label: __('Send and reject'),
+            variant: 'solid',
+            theme: 'red',
+            loading: rejectCase.loading,
+            onClick: sendRejection,
+          },
+        ]"
+      >
+        <template #default>
+          <div class="flex flex-col gap-2">
+            <p class="text-sm text-ink-gray-6">
+              {{
+                __(
+                  'This is emailed to the client now, with the RM, CSS and the IB copied. The case is rejected when it is sent.'
+                )
+              }}
+            </p>
+            <FormControl
+              v-model="rejectionMessage"
+              :label="__('Rejection email')"
+              type="textarea"
+              :placeholder="__('Write the letter to the client')"
+            />
+            <ErrorMessage :message="rejectionError" />
+          </div>
+        </template>
+      </Dialog>
 
       <!-- What this stage still needs before it can move on. Shown up here,
            not only in the refusal toast, so the next step is known before an
@@ -84,50 +139,97 @@
         <TabButtons
           v-if="tabButtons.length > 1"
           class="mb-4 self-start"
-          :buttons="tabButtons"
+          :options="tabButtons"
           v-model="activeTab"
         />
         <template v-for="tab in visibleTabs" :key="tab.label">
-          <div v-show="tab.label === activeTab" class="flex flex-col gap-5">
+          <div
+            v-show="tab.label === activeTab"
+            :class="tab.cards ? 'approvals-container' : 'flex flex-col gap-5'"
+          >
+            <ClosureExecutionCards v-if="tab.execution" :doc="values" :requires-dp="requiresDP">
+              <template #remarks>
+                <div v-if="sortedActions.some(action => action.execution_remarks)" class="mt-3">
+                  <FormControl
+                    v-model="executionRemarks"
+                    type="textarea"
+                    :rows="3"
+                    :disabled="applyAction.loading"
+                    :label="__('Remarks (optional)')"
+                    :placeholder="__('Add a note for this step')"
+                  />
+                  <p class="mt-1 text-xs text-ink-gray-6">{{ __('Remarks are saved when you confirm the action.') }}</p>
+                </div>
+              </template>
+            </ClosureExecutionCards>
+            <div :class="tab.cards ? 'approvals-layout' : 'contents'">
+            <div v-for="(group, gi) in sectionGroups(tab)" :key="gi" :class="group.cls">
             <div
-              v-for="(section, si) in visibleSections(tab.sections)"
+              v-for="(section, si) in group.sections"
               :key="si"
-              class="flex flex-col gap-3"
+              class="flex min-w-0 flex-col gap-3"
+              :class="tab.cards ? approvalCardClass(section) : ''"
+              :data-last="tab.cards && section.statusKey ? isLastApproval(section) : undefined"
+              :data-state="tab.cards && section.statusKey ? approvalTheme(section) : undefined"
+              :data-skipped="tab.cards && section.statusKey ? approvalStatus(section) === 'Skipped' : undefined"
             >
+              <span v-if="tab.cards && section.statusKey" class="approval-number" aria-hidden="true">
+                {{ approvalStatus(section) === 'Skipped' ? '–' : approvalStep(section) }}
+              </span>
               <div
-                v-if="section.label"
-                class="text-sm font-medium text-ink-gray-6 border-b pb-1"
+                v-if="section.label || tab.cards"
+                :class="tab.cards ? 'flex items-center justify-between gap-2 text-base font-semibold text-ink-gray-8' : 'text-sm font-medium text-ink-gray-6 border-b pb-1'"
               >
-                {{ section.label }}
+                {{ section.label || __('Closure details') }}
+                <Badge v-if="section.statusKey" :label="__(approvalStatus(section))" :theme="approvalTheme(section)" variant="subtle" />
               </div>
+              <p v-if="section.statusKey && !evalDependsOn(section.depends_on)" class="text-sm text-ink-gray-6">
+                {{ approvalSummary(section) }}
+              </p>
               <div
-                class="grid gap-x-6 items-start"
-                :class="spansFullWidth(section) ? 'grid-cols-1' : 'grid-cols-2'"
+                v-else
+                class="grid gap-x-6 gap-y-3 items-start"
+                :class="tab.cards || spansFullWidth(section) ? 'grid-cols-1' : 'grid-cols-2'"
               >
                 <div
                   v-for="(column, ci) in visibleColumns(section.columns)"
                   :key="ci"
                   class="flex flex-col gap-3"
                 >
-                  <FieldControl
-                    v-for="field in column"
-                    :key="field.fieldname"
-                    :field="field"
-                    :modelValue="values[field.fieldname]"
-                    :doc="values"
-                    :fields="form?.fields || []"
-                    :disabled="isDisabled(field)"
-                    :required="isRequired(field)"
-                    :error="fieldErrors[field.fieldname]"
-                    :rowEditable="form?.row_editable?.[field.fieldname]"
-                    :rowEditableByRow="form?.row_editable_by_row?.[field.fieldname]"
-                    :columnValues="form?.link_values?.[field.fieldname]"
-                    :fixedRows="(form?.fixed_rows || []).includes(field.fieldname)"
-                    :missingRequired="field.fieldname === 'actions' ? form?.missing_required : undefined"
-                    @update:modelValue="(v) => setValue(field, v)"
-                  />
+                  <template v-for="field in column" :key="field.fieldname">
+                    <div v-if="isDisplayValue(field)" class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-sm">
+                      <span class="text-ink-gray-5">{{ field.label }}<span v-if="documentFields.includes(field.fieldname)" class="text-ink-red-3"> *</span></span>
+                      <span class="min-w-0 whitespace-pre-wrap break-words font-medium text-ink-gray-8">{{ displayValue(field) }}</span>
+                    </div>
+                    <FieldControl
+                      v-else
+                      :field="field"
+                      :modelValue="values[field.fieldname]"
+                      :doc="values"
+                      :fields="form?.fields || []"
+                      :disabled="isDisabled(field)"
+                      :required="isRequired(field)"
+                      :releaseRequired="documentFields.includes(field.fieldname)"
+                      :error="fieldErrors[field.fieldname]"
+                      :rowEditable="form?.row_editable?.[field.fieldname]"
+                      :rowEditableByRow="form?.row_editable_by_row?.[field.fieldname]"
+                      :columnValues="form?.link_values?.[field.fieldname]"
+                      :fixedRows="(form?.fixed_rows || []).includes(field.fieldname)"
+                      :missingRequired="field.fieldname === 'actions' ? form?.missing_required : undefined"
+                      @update:modelValue="(v) => setValue(field, v)"
+                    />
+                    <p
+                      v-if="field.fieldname === 'reason_for_closure' && reasonAuthor"
+                      class="-mt-1 break-words text-sm text-ink-gray-6"
+                      :title="reasonAuthor"
+                    >
+                      {{ __('Reason entered by: {0}', [users.getUser(reasonAuthor)?.full_name || reasonAuthor]) }}
+                    </p>
+                  </template>
                 </div>
               </div>
+            </div>
+            </div>
             </div>
           </div>
         </template>
@@ -194,11 +296,16 @@
 import { TicketSymbol } from "@/types";
 import { __ } from "@/translation.ts";
 import FieldControl from "@/components/ticket-agent/FieldControl.vue";
+import ClosureExecutionCards from "@/components/ticket-agent/ClosureExecutionCards.vue";
+import { useUserStore } from "@/stores/user";
 import UserAvatar from "@/components/UserAvatar.vue";
 import { globalStore } from "@/stores/globalStore";
 import {
   Badge,
   Button,
+  Dialog,
+  ErrorMessage,
+  FormControl,
   TabButtons,
   call,
   createResource,
@@ -226,6 +333,14 @@ const workflow = createResource({
 });
 
 const data = computed(() => workflow.data);
+const workflowBadges = computed(() => {
+  const badges = data.value?.workflow?.badges || [];
+  if (!("nil_holding" in values)) return badges;
+  const label = form.value?.fields?.find((field) => field.fieldname === "nil_holding")?.label || __("NIL Holding");
+  return Number(values.nil_holding)
+    ? [{ fieldname: "nil_holding", label, theme: "orange" }]
+    : badges.filter((badge) => badge.fieldname !== "nil_holding");
+});
 
 const values = reactive<Record<string, any>>({});
 // Fields the server refused on the last save, by fieldname. A field stays
@@ -254,7 +369,15 @@ const formMeta = createResource({
       }
     }
     Object.assign(values, defaults, res.values || {});
+    inheritedDocuments.clear();
+    if (res.doctype === "Account Closure Request" && !res.name) {
+      for (const key of closureDocuments) if (values[key]) inheritedDocuments.add(key);
+    }
     enforceCaseTypeApprovals(res.doctype);
+    clearTimeout(previewTimer);
+    previewSeq++;
+    requiresDP.value = !!res.workflow_config?.requires_dp;
+    documentFields.value = res.workflow_config?.required_document_fields || [];
     liveHints.value = null;
     // A new case has no saved rows yet; ask the server which teams it will
     // consult so the cards are on screen before the first save.
@@ -337,6 +460,7 @@ interface WorkflowTransition {
   action: string;
   next_state?: string;
   team?: string | null;
+  execution_remarks?: boolean;
 }
 
 // "Reject" and the per-team "Reject DP" style actions of Account Closure.
@@ -402,9 +526,87 @@ const verificationBannerText = computed(() => {
       );
 });
 
+// The final rejection is a letter, not just a status. CSS writes it here and
+// it goes to the client, with the RM, CSS and the IB copied, as the case is
+// rejected. A team sending the case back is a different action and stays a
+// plain button.
+const showRejectDialog = ref(false);
+const rejectionMessage = ref("");
+const rejectionError = ref("");
+
+// Both DP gates use saved values. Other teams and Reject DP remain available.
+function releaseBlocked(transition: WorkflowTransition): boolean {
+  return ["Release Hold", "Approve DP"].includes(transition.action) &&
+    form.value?.doctype === "Account Closure Request" &&
+    (formMeta.loading || !!form.value.workflow_config?.missing_document_fields?.length);
+}
+
+const showExecutionDialog = ref(false);
+const executionAction = ref("");
+const executionRemarks = ref("");
+
+watch([ticketId, () => values.status], () => {
+  executionRemarks.value = "";
+  showExecutionDialog.value = false;
+});
+
+function submitExecution() {
+  if (applyAction.loading || !showExecutionDialog.value) return;
+  applyAction.submit({
+    ticket: ticketId.value,
+    action: executionAction.value,
+    remarks: executionRemarks.value.trim(),
+  });
+}
+
+function onAction(transition: WorkflowTransition) {
+  if (releaseBlocked(transition)) return;
+  if (transition.execution_remarks) {
+    executionAction.value = transition.action;
+    showExecutionDialog.value = true;
+    return;
+  }
+  if (transition.action !== "Reject Case") {
+    applyAction.submit({ ticket: ticketId.value, action: transition.action });
+    return;
+  }
+  rejectionMessage.value = String(values.rejection_reason || "").trim();
+  rejectionError.value = "";
+  showRejectDialog.value = true;
+}
+
+function sendRejection() {
+  const message = rejectionMessage.value.trim();
+  if (!message) {
+    rejectionError.value = __("Write the rejection email before rejecting the case.");
+    return;
+  }
+  rejectionError.value = "";
+  rejectCase.submit({ ticket: ticketId.value, message });
+}
+
+const rejectCase = createResource({
+  url: "philips_captial.api.reject_closure_case",
+  onSuccess() {
+    showRejectDialog.value = false;
+    toast.success(__("Rejection email sent and the case rejected"));
+    clearFieldErrors();
+    workflow.reload();
+    formMeta.reload();
+    workflowActions.reload();
+    if (history.data) history.reload();
+    refreshTicket?.();
+  },
+  onError(error: any) {
+    toast.error((error?.messages || [error?.message || __("The rejection email could not be sent")]).join(" "));
+  },
+});
+
 const applyAction = createResource({
   url: "philips_captial.api.apply_workflow_action",
   onSuccess() {
+    showExecutionDialog.value = false;
+    executionRemarks.value = "";
     toast.success(__("Workflow updated"));
     clearFieldErrors();
     workflow.reload();
@@ -440,11 +642,15 @@ const applyAction = createResource({
 // ---- layout: fields -> tabs -> sections -> columns ----
 interface Section {
   label: string;
+  statusKey?: string;
   depends_on?: string;
   columns: any[][];
 }
 interface Tab {
   label: string;
+  fieldname?: string;
+  cards?: boolean;
+  execution?: boolean;
   depends_on?: string;
   sections: Section[];
 }
@@ -465,7 +671,12 @@ const tabs = computed<Tab[]>(() => {
 
   for (const f of form.value?.fields || []) {
     if (f.fieldtype === "Tab Break") {
-      tab = { label: f.label, depends_on: f.depends_on, sections: [] };
+      const closure = form.value?.doctype === "Account Closure Request";
+      tab = {
+        label: f.label, fieldname: f.fieldname, depends_on: f.depends_on, sections: [],
+        cards: closure && f.fieldname === "approvals_tab",
+        execution: closure && f.fieldname === "execution_tab",
+      };
       out.push(tab);
       section = null;
       continue;
@@ -479,6 +690,9 @@ const tabs = computed<Tab[]>(() => {
       continue;
     }
     if (!section) startSection("");
+    if (tab.cards && f.fieldname.endsWith("_status")) {
+      section!.statusKey = f.fieldname;
+    }
     if (f.fieldtype === "Column Break") {
       // A column break starts the next column, so the fields that follow stack
       // under each other instead of continuing across the row.
@@ -504,8 +718,54 @@ function evalDependsOn(expr: string | undefined): boolean {
   }
 }
 
+const users = useUserStore();
+const reasonAuthor = computed(() =>
+  values.reason_for_closure && values.reason_for_closure === pristine.value.reason_for_closure
+    ? form.value?.workflow_config?.reason_entered_by
+    : null
+);
+// Compact audit text belongs only to the approval cards. Other tabs use the original controls.
+const approvalFields = computed(() => new Set(
+  tabs.value.find(tab => tab.cards)?.sections.flatMap(section => section.columns.flat())
+));
+
+function isDisplayValue(field: any) {
+  if (!approvalFields.value.has(field) || field.fieldtype === "Table") return false;
+  return field.read_only || (isDisabled(field) && (field.fetch_from || field.fieldname.endsWith("_remarks") || field.fieldname === "reason_for_closure"));
+}
+
+// The summary card lists all of these even when blank, so agents see what is missing.
+const closureDetailFields = ["reason_for_closure"];
+// Derived routing flags are already reflected by the Compliance and Management cards.
+const hiddenApprovalFields = ["compliance_required", "compliance_reason", "management_required"];
+
+function displayValue(field: any) {
+  const value = values[field.fieldname];
+  if (closureDetailFields.includes(field.fieldname) && !hasValue(value) && field.fieldtype !== "Check") return __("Not provided");
+  if (field.fieldtype === "Check") return Number(value) ? __("Yes") : __("No");
+  if (field.fieldtype === "Datetime") return dayjs(value).format("DD MMM YYYY, hh:mm a");
+  if (field.options === "User") return users.getUser(value)?.full_name || value;
+  return value;
+}
+
 function visibleFields(fields: any[]) {
-  return fields.filter((f) => evalDependsOn(f.depends_on));
+  return fields.filter((f) => {
+    if (form.value?.doctype === "Account Closure Request" && approvalFields.value.has(f)) {
+      if (hiddenApprovalFields.includes(f.fieldname)) return false;
+      if (closureDetailFields.includes(f.fieldname)) return true;
+    }
+    if (!evalDependsOn(f.depends_on)) return false;
+    if (form.value?.doctype !== "Account Closure Request") return true;
+    const key = f.fieldname;
+    if (["closed_by", "closed_on"].includes(key)) return false;
+    if (key === "rejection_reason" && !hasValue(values[key])) return false;
+    if (key === "management_status" && isDisabled(f)) return false;
+    // Read-only decision states are already shown in the card header.
+    if (["rm_status", "hod_status", "compliance_status"].includes(key)) return false;
+    if (key === "management_response_mail" && isDisabled(f) && !values[key]) return false;
+    if (key === "management_response_note" && isDisabled(f) && !values[key]) return false;
+    return !isDisplayValue(f) || hasValue(values[key]) || documentFields.value.includes(key);
+  });
 }
 
 // Drop columns that `depends_on` has emptied, so a hidden column leaves no gap.
@@ -513,15 +773,21 @@ function visibleColumns(columns: any[][]) {
   return columns.map(visibleFields).filter((column) => column.length);
 }
 
-// A section whose every field is hidden must take its heading with it —
-// otherwise a status-specific block leaves a bare title behind, e.g.
-// "Reminders" on an application that was never an exception.
-function visibleSections(sections: any[]) {
-  return sections.filter(
-    (section) =>
-      evalDependsOn(section.depends_on) &&
-      visibleColumns(section.columns).length
+// Approval cards keep their status header even before their inputs become visible.
+function visibleSections(sections: Section[]) {
+  return sections.filter(section => section.statusKey ||
+    (evalDependsOn(section.depends_on) && visibleColumns(section.columns).length)
   );
+}
+
+// Approvals show the closure summary beside the timeline when the pane has room.
+function sectionGroups(tab: Tab) {
+  const sections = visibleSections(tab.sections);
+  if (!tab.cards) return [{ cls: "contents", sections }];
+  return [
+    { cls: "approvals-aside", sections: sections.filter(section => !section.statusKey) },
+    { cls: "approvals-main", sections: sections.filter(section => section.statusKey) },
+  ].filter(group => group.sections.length);
 }
 
 function hasActionHistory(section: Section): boolean {
@@ -553,14 +819,30 @@ function spansFullWidth(section: Section): boolean {
 const visibleTabs = computed<Tab[]>(() =>
   tabs.value.filter(
     (tab) =>
-      evalDependsOn(tab.depends_on) && visibleSections(tab.sections).length
+      evalDependsOn(tab.depends_on) && (tab.execution || visibleSections(tab.sections).length)
   )
 );
 
-// History is not built from fields, so it is appended to the field tabs
-// rather than derived from them.
+const stageAssignees = computed<string[]>(() => form.value?.workflow_config?.stage_assignees || []);
+// The active workflow stage stays marked even when the agent reads a different tab.
+const progressTab = computed(() => {
+  if (form.value?.doctype !== "Account Closure Request" || !form.value.name) return;
+  const stage = values.status;
+  if (["CSS Entry", "Returned to CSS"].includes(stage)) return "request_tab";
+  if (stage === "On Hold") return "holdings_tab";
+  if (stage === "Confirmations Pending") return "confirmations_tab";
+  if (["RM Pending", "HOD Pending", "Compliance Pending", "Awaiting Management"].includes(stage)) return "approvals_tab";
+  if (["DP Execution", "ISIN Activation Hold", "CSS Execution", "Payments Execution",
+    "CSS Final Review", "Account Opening Execution"].includes(stage)) return "execution_tab";
+});
+
 const tabButtons = computed(() => [
-  ...visibleTabs.value.map((t) => ({ label: t.label, value: t.label })),
+  ...visibleTabs.value.map((t) => ({
+    label: t.label, value: t.label,
+    ...(progressTab.value && t.fieldname === progressTab.value
+      ? { class: "closure-in-progress", tooltip: __("In progress: {0}", [values.status]) }
+      : {}),
+  })),
   { label: HISTORY_TAB, value: HISTORY_TAB },
 ]);
 
@@ -585,6 +867,17 @@ watch(activeTab, (tab) => {
 // the fetched name blank until the doc is written. Resolve it now, the way the
 // Desk form does.
 async function setValue(field: any, value: any) {
+  if (isNewClosureEntry()) {
+    inheritedDocuments.delete(field.fieldname);
+    if ((field.fieldname === "customer" && value !== values.customer) ||
+        (field.fieldname === "demat_account" && value !== "Yes")) {
+      for (const key of inheritedDocuments) values[key] = "";
+      inheritedDocuments.clear();
+    }
+  }
+  if (form.value?.doctype === "Account Closure Request" && field.fieldname === "demat_account" && values.demat_account !== value) {
+    values.nil_holding = value === "No" ? 1 : 0;
+  }
   values[field.fieldname] = value;
   if (fieldErrors[field.fieldname] && hasValue(value)) {
     delete fieldErrors[field.fieldname];
@@ -592,17 +885,15 @@ async function setValue(field: any, value: any) {
   if (field.fieldname === "consideration" && form.value?.doctype === "Stock Transfer Request") {
     updateHodApproval();
   }
-  if (form.value?.live_preview) {
-    // Until the agent picks the closing desk it follows the demat answer.
-    // Their pick is recorded in a flag the server reads; the value the
-    // preview writes back is not a pick and never sets it.
-    if (field.fieldname === "execution_desk" && value) {
-      values.execution_desk_chosen = 1;
-    }
-    schedulePreview();
+  if (form.value?.live_preview) schedulePreview();
+  if (field.fieldname === "demat_account" && value === "Yes" && isNewClosureEntry()) {
+    await fillMissingDematFields();
+    return;
   }
   if (field.fieldtype !== "Link" || !form.value?.doctype) return;
   await applyFetched(field.fieldname, value);
+  // Customer autofill may supply the Demat answer after the first preview.
+  if (form.value?.live_preview && field.fieldname === "customer") schedulePreview();
   if (field.fieldname === "case_type") {
     enforceCaseTypeApprovals(form.value.doctype);
   }
@@ -619,10 +910,13 @@ async function setValue(field: any, value: any) {
 // the confirmation cards of a new case and the stage hints are updated from
 // the reply. Nothing is saved.
 const liveHints = ref<StageHint[] | null>(null);
+const documentFields = ref<string[]>([]);
+const requiresDP = ref(false);
 let previewTimer: ReturnType<typeof setTimeout> | undefined;
 let previewSeq = 0;
 
 function schedulePreview() {
+  previewSeq++;
   clearTimeout(previewTimer);
   // Typing in a text box fires per keystroke; one request per pause is enough.
   previewTimer = setTimeout(() => runPreview(false), 300);
@@ -647,6 +941,8 @@ async function runPreview(initial: boolean) {
     values[key] = value;
   }
   if (res.hints) liveHints.value = res.hints;
+  requiresDP.value = !!res.requires_dp;
+  documentFields.value = res.required_document_fields || [];
   // Rows for a case that does not exist yet. An existing case's rows are the
   // server's and are never replaced here.
   if (res.confirmations && !form.value?.name) {
@@ -742,7 +1038,19 @@ async function applyFetched(fieldname: string, value: any, seen = new Set<string
     value: value || "",
   });
 
+  if (fieldname === "customer" && values.customer !== value) return;
   for (const [target, fetchedValue] of Object.entries(fetched || {})) {
+    // Never import another client's files into an existing closure.
+    if (form.value?.doctype === "Account Closure Request" && fieldname === "customer") {
+      if (values.customer !== value) return;
+      if (closureDocuments.includes(target)) {
+        if (isNewClosureEntry() && (values.demat_account || fetched.demat_account) === "Yes") {
+          fillClientDefault(target, fetchedValue);
+        }
+        continue;
+      }
+      if (dematFields.includes(target) && !isNewClosureEntry()) continue;
+    }
     const df = fieldsByName.value[target];
     // Never overwrite something the agent set in an editable field.
     if (df && !df.read_only && values[target]) continue;
@@ -762,7 +1070,88 @@ const fieldsByName = computed<Record<string, any>>(() =>
   )
 );
 
+const dematFields = ["demat_account", "depository", "account_mode", "dp_id", "dp_name", "demat_client_id"];
+const closureDocuments = ["dis_reference", "dis_slip", "closure_form", "target_dp_cmr", "target_dp", "target_client"];
+const inheritedDocuments = new Set<string>();
+
+function fillClientDefault(key: string, value: unknown) {
+  if (values[key] || !value) return;
+  values[key] = value;
+  if (closureDocuments.includes(key)) inheritedDocuments.add(key);
+}
+
+function isNewClosureEntry() {
+  return form.value?.doctype === "Account Closure Request" && !form.value.name && values.status === "CSS Entry";
+}
+
+async function fillMissingDematFields() {
+  const customer = values.customer;
+  const keys = [...dematFields, ...closureDocuments];
+  if (!customer || keys.every(key => values[key])) return;
+  try {
+    const client = await call("philips_captial.api.fetch_linked_values", {
+      doctype: "Account Closure Request", fieldname: "customer", value: customer,
+    });
+    if (!isNewClosureEntry() || values.customer !== customer || values.demat_account !== "Yes") return;
+    for (const key of keys) fillClientDefault(key, client[key]);
+    schedulePreview();
+  } catch {
+    toast.error(__("Could not fetch Demat fields from the client."));
+  }
+}
+
+function approvalStatus(section: Section): string {
+  const key = section.statusKey || "";
+  const status = values[key];
+  if (status && !["Not Asked", "Not Required"].includes(status)) return status;
+  if (key === "compliance_status" && !Number(values.compliance_required)) return "Skipped";
+  return values.status === "Rejected" ? "Not started" : "Upcoming";
+}
+
+function approvalSummary(section: Section): string {
+  const status = approvalStatus(section);
+  if (status === "Skipped") return __("Skipped: no Compliance rule applies to this case.");
+  if (status === "Not started") return __("The case was rejected before this review.");
+  switch (section.statusKey) {
+    case "rm_status": return __("Starts after all required teams confirm.");
+    case "hod_status": return __("Starts after RM approval.");
+    case "compliance_status": return __("Starts after HOD approval.");
+    default: return Number(values.compliance_required)
+      ? __("Starts after Compliance approval.") : __("Starts after HOD approval.");
+  }
+}
+
+// Number the approval stages in order; the closure details card is not a stage.
+function approvalSections(): Section[] {
+  return visibleSections(tabs.value.find(tab => tab.cards)?.sections || []).filter(section => section.statusKey);
+}
+function approvalStep(section: Section): number {
+  return approvalSections().indexOf(section) + 1;
+}
+function isLastApproval(section: Section): boolean {
+  const sections = approvalSections();
+  return sections[sections.length - 1] === section;
+}
+
+function approvalTheme(section: Section) {
+  const status = approvalStatus(section);
+  if (status === "Approved") return "green";
+  if (status === "Rejected") return "red";
+  if (status === "Pending" || status === "Awaiting Reply") return "orange";
+  return "gray";
+}
+
+function approvalCardClass(section: Section) {
+  const base = "rounded-lg border p-3 " + (section.statusKey ? "approval-step " : "");
+  if (!section.statusKey) return base + "border-outline-gray-2 bg-surface-gray-1";
+  const theme = approvalTheme(section);
+  if (theme === "red") return base + "border-outline-red-1 bg-surface-red-1";
+  if (theme === "orange") return base + "border-outline-amber-1 bg-surface-amber-1";
+  return base + "border-outline-gray-2 bg-surface-gray-1";
+}
+
 function isRequired(field: any): boolean {
+  if (field.fieldname === "reason_for_closure" && values.status === "RM Pending") return true;
   if (field.reqd) return true;
   if (field.mandatory_depends_on) {
     return evalDependsOn(field.mandatory_depends_on);
@@ -773,6 +1162,8 @@ function isRequired(field: any): boolean {
 function isDisabled(field: any): boolean {
   const f = form.value;
   if (!f?.perms?.write) return true;
+  const editable = f.workflow_config?.editable_fields;
+  if (editable && !editable.includes(field.fieldname)) return true;
   // `fetch_from` alone only supplies a default; the doctype says whether the
   // value may then be edited. Locking every fetched field would stop an agent
   // correcting one the source got wrong.
@@ -896,3 +1287,109 @@ watch(ticketId, () => {
   workflowActions.reload();
 });
 </script>
+
+<style scoped>
+:deep(.closure-in-progress) {
+  position: relative;
+  box-shadow: inset 0 -3px #d97706;
+}
+:deep(.closure-in-progress > :first-child) {
+  color: #92400e;
+  background: #fef3c7;
+  font-weight: 600;
+}
+:deep(.closure-in-progress > :first-child::before) {
+  content: '';
+  width: 0.45rem;
+  height: 0.45rem;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: #d97706;
+}
+:deep(.closure-in-progress[data-state='checked']) {
+  outline: 2px solid #d97706;
+  outline-offset: -2px;
+}
+
+/* Size from the ticket pane, not the browser window behind its side panels. */
+.approvals-container {
+  container-type: inline-size;
+}
+.approvals-layout,
+.approvals-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.approvals-layout {
+  max-width: 72rem;
+}
+.approvals-aside {
+  min-width: 0;
+}
+@container (min-width: 52rem) {
+  .approvals-layout {
+    flex-direction: row-reverse;
+    align-items: flex-start;
+    gap: 1.5rem;
+  }
+  .approvals-main {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .approvals-aside {
+    flex: 0 0 20rem;
+    position: sticky;
+    top: 0;
+  }
+}
+
+/* Approval stages share the execution timeline's rail. */
+.approval-step {
+  position: relative;
+  margin-left: 3rem;
+}
+.approval-number {
+  position: absolute;
+  left: -3rem;
+  top: 0.5rem;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 50%;
+  font-weight: 600;
+  color: #334155;
+  background: #e2e8f0;
+}
+.approval-step:not([data-last='true'])::after {
+  content: '';
+  position: absolute;
+  left: calc(-2rem - 1px);
+  top: 2.5rem;
+  bottom: -1.25rem;
+  width: 2px;
+  background: #94a3b8;
+}
+.approval-step[data-state='green'] > .approval-number,
+.approval-step[data-state='green']:not([data-last='true'])::after {
+  color: white;
+  background: #047857;
+}
+.approval-step[data-state='orange'] > .approval-number {
+  color: #422006;
+  background: #fbbf24;
+}
+.approval-step[data-state='red'] > .approval-number {
+  color: white;
+  background: #dc2626;
+}
+.approval-step[data-skipped='true'] {
+  opacity: 0.8;
+}
+.approval-step[data-skipped='true'] > .approval-number {
+  background: white;
+  border: 2px dashed #94a3b8;
+}
+</style>

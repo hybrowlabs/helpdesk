@@ -147,6 +147,7 @@ const NEW_ROW_FIELDS = ["required", "note", "not_required_reason"];
 
 function canEdit(row: Record<string, any>, fieldname: string): boolean {
   if (props.disabled) return false;
+  if (!row.name && row.team === "DP") return fieldname === "note";
   if (!row.name) return NEW_ROW_FIELDS.includes(fieldname);
   return !!props.editableByRow?.[row.name]?.includes(fieldname);
 }

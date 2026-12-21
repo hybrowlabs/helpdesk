@@ -8,6 +8,7 @@
         :disabled="disabled"
         @update:modelValue="(v: boolean) => emit('update:modelValue', v ? 1 : 0)"
       />
+      <span v-if="releaseRequired" class="text-ink-red-3" :title="__('Required for DP clearance and approval')">*</span>
     </div>
     <!-- A tick box states a choice but not its consequence. "Copy IB on
          Emails" is the case this exists for: the description is where the
@@ -21,9 +22,12 @@
     class="flex flex-col gap-1"
     :class="error ? INVALID_CLASS : ''"
   >
-    <!-- Required is a note about what still has to be filled in. A locked
-         field cannot be filled in, so it carries no marker. -->
-    <FormLabel :label="field.label" :required="required && !disabled" />
+    <!-- Release requirements remain visible even when another team owns the field. -->
+    <FormLabel
+      :label="field.label"
+      :required="releaseRequired || (required && !disabled)"
+      :title="releaseRequired ? __('Required for DP clearance and approval') : undefined"
+    />
     <!-- Account Closure's two tables have a purpose-built view: a grid of one
          card per team, and a read-only decision timeline. Matched on the child
          doctype, not the fieldname, because Stock Transfer has its own
@@ -299,6 +303,7 @@ const props = defineProps<{
   modelValue: any;
   disabled?: boolean;
   required?: boolean;
+  releaseRequired?: boolean;
   // Set while the server has refused this field. Outlines the control in red
   // and shows the message; the form removes it once the field has a value.
   error?: string;
