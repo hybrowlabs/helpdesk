@@ -69,33 +69,53 @@
 
       <Dialog
         v-model:open="showRejectDialog"
-        :title="__('Reject this case')"
-        :actions="[
-          {
-            label: __('Send and reject'),
-            variant: 'solid',
-            theme: 'red',
-            loading: rejectCase.loading,
-            onClick: sendRejection,
-          },
-        ]"
+        :title="__('Rejection email')"
+        size="3xl"
       >
-        <template #default>
-          <div class="flex flex-col gap-2">
-            <p class="text-sm text-ink-gray-6">
-              {{
-                __(
-                  'This is emailed to the client now, with the RM, CSS and the IB copied. The case is rejected when it is sent.'
-                )
-              }}
-            </p>
-            <FormControl
-              v-model="rejectionMessage"
-              :label="__('Rejection email')"
-              type="textarea"
-              :placeholder="__('Write the letter to the client')"
+        <div class="flex flex-col gap-4 text-base text-ink-gray-8">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-sm text-ink-gray-6">{{ __('Select a contact or type an email and press Enter.') }}</span>
+            <Button variant="ghost" :label="__('Restore defaults')" @click="resetRecipients" />
+          </div>
+          <div :key="recipientVersion" class="divide-y divide-outline-gray-2 rounded-lg border border-outline-gray-2">
+            <div class="flex items-start gap-2 p-3" role="group" :aria-label="__('To')">
+              <span class="w-12 shrink-0 pt-1.5 font-medium">{{ __('To') }} <span class="text-ink-red-3">*</span></span>
+              <EmailMultiSelect
+                ref="toPicker" v-model="rejectionTo" class="min-w-0 flex-1"
+                :existing-users="rejectionCc" :validate="validateEmailWithZod"
+                fixed-search allow-custom-email :custom-email-label="__('Add recipient')"
+                :placeholder="__('Add recipient')"
+              />
+            </div>
+            <div class="flex items-start gap-2 p-3" role="group" :aria-label="__('Cc')">
+              <span class="w-12 shrink-0 pt-1.5 font-medium">{{ __('Cc') }}</span>
+              <EmailMultiSelect
+                ref="ccPicker" v-model="rejectionCc" class="min-w-0 flex-1"
+                :existing-users="rejectionTo" :validate="validateEmailWithZod"
+                fixed-search allow-custom-email :custom-email-label="__('Add recipient')"
+                :placeholder="__('Add Cc (optional)')"
+              />
+            </div>
+            <div class="flex gap-2 px-3 py-3 text-ink-gray-6">
+              <span class="w-12 shrink-0">{{ __('Subject') }}</span>
+              <span class="truncate">Re: {{ ticket?.doc?.subject }}</span>
+            </div>
+          </div>
+          <label class="flex flex-col gap-2">
+            <span class="font-medium">{{ __('Message') }} <span class="text-ink-red-3">*</span></span>
+            <textarea
+              v-model="rejectionMessage" rows="10"
+              class="min-h-36 w-full resize-y rounded-lg border-outline-gray-2 bg-surface-base p-3 text-base leading-6 focus:border-outline-gray-5 focus:ring-0"
+              :placeholder="__('Explain why the case is being rejected and what the client can do next.')"
             />
-            <ErrorMessage :message="rejectionError" />
+          </label>
+          <p class="text-sm text-ink-gray-6">{{ __('Sending this email rejects the case and saves the message as the rejection reason.') }}</p>
+          <ErrorMessage :message="rejectionError" />
+        </div>
+        <template #actions>
+          <div class="flex justify-end gap-2">
+            <Button :label="__('Cancel')" :disabled="rejectCase.loading" @click="showRejectDialog = false" />
+            <Button theme="red" variant="solid" :label="__('Send and reject')" :loading="rejectCase.loading" @click="sendRejection" />
           </div>
         </template>
       </Dialog>
@@ -296,6 +316,8 @@
 import { TicketSymbol } from "@/types";
 import { __ } from "@/translation.ts";
 import FieldControl from "@/components/ticket-agent/FieldControl.vue";
+import EmailMultiSelect from "@/components/EmailMultiSelect.vue";
+import { validateEmailWithZod } from "@/utils";
 import ClosureExecutionCards from "@/components/ticket-agent/ClosureExecutionCards.vue";
 import { useUserStore } from "@/stores/user";
 import UserAvatar from "@/components/UserAvatar.vue";
@@ -532,7 +554,20 @@ const verificationBannerText = computed(() => {
 // plain button.
 const showRejectDialog = ref(false);
 const rejectionMessage = ref("");
+const rejectionTo = ref<string[]>([]);
+const rejectionCc = ref<string[]>([]);
 const rejectionError = ref("");
+const toPicker = ref<InstanceType<typeof EmailMultiSelect>>();
+const ccPicker = ref<InstanceType<typeof EmailMultiSelect>>();
+const recipientVersion = ref(0);
+
+function resetRecipients() {
+  const defaults = form.value?.workflow_config?.rejection_recipients;
+  rejectionTo.value = [...(defaults?.to || [])];
+  rejectionCc.value = [...(defaults?.cc || [])];
+  recipientVersion.value++;
+  rejectionError.value = "";
+}
 
 // Both DP gates use saved values. Other teams and Reject DP remain available.
 function releaseBlocked(transition: WorkflowTransition): boolean {
@@ -570,19 +605,33 @@ function onAction(transition: WorkflowTransition) {
     applyAction.submit({ ticket: ticketId.value, action: transition.action });
     return;
   }
+  resetRecipients();
   rejectionMessage.value = String(values.rejection_reason || "").trim();
-  rejectionError.value = "";
   showRejectDialog.value = true;
 }
 
 function sendRejection() {
+  if (rejectCase.loading) return;
+  if (toPicker.value?.hasPendingInput() || ccPicker.value?.hasPendingInput()) {
+    rejectionError.value = __("Press Enter to add the address or clear the search before sending.");
+    return;
+  }
   const message = rejectionMessage.value.trim();
   if (!message) {
     rejectionError.value = __("Write the rejection email before rejecting the case.");
     return;
   }
+  if (!rejectionTo.value.length) {
+    rejectionError.value = __("Add at least one To recipient.");
+    return;
+  }
   rejectionError.value = "";
-  rejectCase.submit({ ticket: ticketId.value, message });
+  rejectCase.submit({
+    ticket: ticketId.value,
+    message,
+    to: JSON.stringify(rejectionTo.value),
+    cc: JSON.stringify(rejectionCc.value),
+  });
 }
 
 const rejectCase = createResource({

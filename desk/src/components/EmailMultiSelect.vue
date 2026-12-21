@@ -1,6 +1,7 @@
 <template>
   <div>
-    <div class="flex flex-wrap gap-1">
+    <div class="flex gap-1" :class="fixedSearch ? 'flex-col' : 'flex-wrap'">
+      <div :class="fixedSearch ? 'flex h-16 flex-wrap content-start gap-1 overflow-auto' : 'contents'">
       <Button
         ref="emails"
         v-for="value in values"
@@ -29,7 +30,8 @@
           />
         </template>
       </Button>
-      <div class="flex-1 min-w-32">
+      </div>
+      <div :class="fixedSearch ? 'order-first w-full' : 'flex-1 min-w-32'" @keydown.enter.capture="commitTypedEmail">
         <ComboboxRoot
           :model-value="tempSelection"
           :open="showOptions"
@@ -140,6 +142,8 @@ const props = defineProps({
   inputClass: { type: String, default: "" },
   existingUsers: { type: Array, default: () => [] },
   allowCustomEmail: { type: Boolean, default: false },
+  closeOnSelect: { type: Boolean, default: false },
+  fixedSearch: { type: Boolean, default: false },
   additionalFilters: { type: Array, default: () => [] },
   copyOnClick: { type: Boolean, default: false },
   customEmailLabel: { type: String, default: __("Invite via email") },
@@ -350,8 +354,17 @@ function onSelect(val) {
   }
   query.value = "";
   tempSelection.value = null;
-  showOptions.value = true;
-  nextTick(() => setFocus());
+  showOptions.value = !props.closeOnSelect;
+  if (!props.closeOnSelect) nextTick(() => setFocus());
+}
+
+// A debounced search may still highlight a different contact when Enter is pressed.
+function commitTypedEmail(event) {
+  const email = query.value.trim();
+  if (event.isComposing || !props.allowCustomEmail || !email || !props.validate?.(email)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  onSelect(email);
 }
 
 // Commit the current query as a pill on Enter, comma or space.
@@ -387,5 +400,9 @@ onMounted(() => {
   search.value?.$el?.setAttribute("autocomplete", "new-password");
 });
 
-defineExpose({ setFocus });
+function hasPendingInput() {
+  return Boolean(query.value.trim());
+}
+
+defineExpose({ setFocus, hasPendingInput });
 </script>
