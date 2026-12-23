@@ -167,7 +167,7 @@
             v-show="tab.label === activeTab"
             :class="tab.cards ? 'approvals-container' : 'flex flex-col gap-5'"
           >
-            <ClosureExecutionCards v-if="tab.execution" :doc="values" :requires-dp="requiresDP">
+            <ClosureExecutionCards v-if="tab.execution" :doc="values" :requires-dp="requiresDP" :stage-labels="stageLabels">
               <template #remarks>
                 <div v-if="sortedActions.some(action => action.execution_remarks)" class="mt-3">
                   <FormControl
@@ -873,6 +873,8 @@ const visibleTabs = computed<Tab[]>(() =>
 );
 
 const stageAssignees = computed<string[]>(() => form.value?.workflow_config?.stage_assignees || []);
+// Execution stage names the desk set on Account Closure Settings; display only.
+const stageLabels = computed<Record<string, string>>(() => form.value?.workflow_config?.stage_labels || {});
 // The active workflow stage stays marked even when the agent reads a different tab.
 const progressTab = computed(() => {
   if (form.value?.doctype !== "Account Closure Request" || !form.value.name) return;

@@ -57,7 +57,13 @@ import { Badge, dayjs } from "frappe-ui";
 import { useUserStore } from "@/stores/user";
 import { __ } from "@/translation.ts";
 
-const props = defineProps<{ doc: Record<string, any>; requiresDp: boolean }>();
+// `stageLabels` maps a stage to the name the desk configured for it; a stage it
+// does not name keeps its own. Only what is displayed changes, never the stage.
+const props = defineProps<{
+  doc: Record<string, any>;
+  requiresDp: boolean;
+  stageLabels?: Record<string, string>;
+}>();
 const users = useUserStore();
 
 type ExecutionEvent = {
@@ -68,6 +74,7 @@ type ExecutionEvent = {
   on_date?: string;
 };
 
+const stageName = (stage: string) => props.stageLabels?.[stage] || __(stage);
 const holdStage = "ISIN Activation Hold";
 const stages = [
   ["DP Execution", "Complete DP Execution", "Complete DP execution or put the case on hold for ISIN activation."],
@@ -110,8 +117,8 @@ const steps = computed(() => {
     }
     const done = !active && (completion >= 0 || final);
     return [{
-      stage, label: __(stage), active, done, events,
-      status: done ? __("Completed") : !active ? __("Upcoming") : held ? __("ISIN hold") : __("In progress"),
+      stage, label: stageName(stage), active, done, events,
+      status: done ? __("Completed") : !active ? __("Upcoming") : held ? props.stageLabels?.[holdStage] || __("ISIN hold") : __("In progress"),
       hint: held && active ? __("Release the hold after ISIN activation to resume DP execution.") : __(hint),
     }];
   });
