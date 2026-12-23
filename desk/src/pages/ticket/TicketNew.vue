@@ -285,9 +285,14 @@ function withClientLine(content: string, customer: string) {
   );
 }
 
+// Ticket types whose subject and description are filled from the type's own
+// intake text, with the client's name and ID dropped in. Each is a workflow
+// ticket whose first screen is the Stock Transfer / Account Closure form.
+const INTAKE_TYPES = ["Stock Transfer", "Account Closure"];
+
 function withSourceLine(content: string, clientId: string) {
   return content.replace(
-    /(<p>\s*Source DP \/ Client ID:)\s*(.*?)(<\/p>)/i,
+    /(<p>\s*(?:Source DP \/ Client ID|Client ID \/ DP ID):)\s*(.*?)(<\/p>)/i,
     (_match, prefix, _value, suffix) =>
       `${prefix}${clientId ? ` ${escapeHtml(clientId)}` : ""}${suffix}`
   );
@@ -296,7 +301,7 @@ function withSourceLine(content: string, clientId: string) {
 async function applyStockTransferIntake(canUpdateSubject: boolean) {
   const customer = String(templateFields.customer || "");
   const intake = await call("philips_captial.pc_core.type_intake.get_intake", {
-    ticket_type: "Stock Transfer",
+    ticket_type: String(templateFields.ticket_type || "Stock Transfer"),
     customer,
   });
   if (!intake) return;
@@ -334,7 +339,7 @@ async function handleOnFieldChange(
   if (
     fieldname === "ticket_type" &&
     !isCustomerPortal.value &&
-    (fieldDependentFns?.size || templateFields.ticket_type === "Stock Transfer")
+    (fieldDependentFns?.size || INTAKE_TYPES.includes(templateFields.ticket_type))
   ) {
     if (canUpdateSubject) subject.value = "";
     if (canUpdateDescription) description.value = "";
@@ -353,13 +358,13 @@ async function handleOnFieldChange(
     await Promise.all(pendingFieldChanges);
   } finally {
     if (fieldname === "ticket_type") {
-      if (templateFields.ticket_type === "Stock Transfer") {
+      if (INTAKE_TYPES.includes(templateFields.ticket_type)) {
         await applyStockTransferIntake(canUpdateSubject);
       } else {
         if (canUpdateSubject) lastAutoSubject = subject.value;
         if (canUpdateDescription) lastAutoDescription = description.value;
       }
-    } else if (templateFields.ticket_type === "Stock Transfer") {
+    } else if (INTAKE_TYPES.includes(templateFields.ticket_type)) {
       await applyStockTransferIntake(canUpdateSubject);
     } else if (canUpdateSubject) {
       lastAutoSubject = subject.value;
